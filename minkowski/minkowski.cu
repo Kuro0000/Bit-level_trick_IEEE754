@@ -58,11 +58,11 @@ __global__ void trasposta(float* const in, float*  out, int righe, int colonne) 
     __shared__ float tile[32][33];
     int x = blockIdx.x * 32 + threadIdx.x;
     int y = blockIdx.y * 32 + threadIdx.y;
-    tile[threadIdx.y][threadIdx.x] = in[(size_t)y * colonne + x];
+    tile[threadIdx.y][threadIdx.x] = in[y * colonne + x];
     __syncthreads();
     x = blockIdx.y * 32 + threadIdx.x;
     y = blockIdx.x * 32 + threadIdx.y;
-    out[(size_t)y * righe + x] = tile[threadIdx.x][threadIdx.y];
+    out[y * righe + x] = tile[threadIdx.x][threadIdx.y];
 }
 
 
