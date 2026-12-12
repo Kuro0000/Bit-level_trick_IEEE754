@@ -95,29 +95,16 @@ __global__ void minkowski_cuda_trasposta(float *A, float *Bt, float *C, int N, i
 }
 
 __device__ float pow_trucco(float d, float p) {
-    int32_t b;
-    b = __float_as_int(d) & 0x7FFFFFFF;      // bit di |d|
-    if (b < 0x00800000) {
-        if (b == 0)
-            return 0.0f;
-        float temp = (float)b;
-        memcpy(&b, &temp, sizeof b);
-        b -= 149 << 23;
-    }
+    int32_t b = __float_as_int(d) & 0x7FFFFFFF;   // bit di |d|
+    if (b < 0x00800000)
+        return 0.0f;
 
-    int32_t L = b - BIAS_32;
+    int32_t L  = b - BIAS_32;
     int32_t Lp = (int32_t)((float)L * p);
-    int32_t scale_bits = BIAS_32;               // 1.0f in bit IEEE 754 (E = 127)
-    if (Lp < LP_MIN) {
-        Lp += 64 << 23;
-        scale_bits -= 64 << 23;
-    }
+    if (Lp < LP_MIN)
+        return 0.0f;
 
-    int32_t r = Lp + BIAS_32;
-    float y, scale;
-    y = __int_as_float(r);
-    scale = __int_as_float(scale_bits);
-    return y * scale;
+    return __int_as_float(Lp + BIAS_32);
 }
 __global__ void minkowski_cuda_trucco(float *A, float *B, float *C, int N, int M, int D, float p) {
     unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
