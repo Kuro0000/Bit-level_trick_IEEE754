@@ -94,17 +94,13 @@ __global__ void minkowski_cuda_trasposta(float *A, float *Bt, float *C, int N, i
     }
 }
 
-__device__ float pow_trucco(float d, float p) {
-    int32_t b = __float_as_int(d) & 0x7FFFFFFF;   // bit di |d|
-    if (b < 0x00800000)
-        return 0.0f;
 
-    int32_t L  = b - BIAS_32;
-    int32_t Lp = (int32_t)((float)L * p);
-    if (Lp < LP_MIN)
-        return 0.0f;
 
-    return __int_as_float(Lp + BIAS_32);
+__device__ __forceinline__ float pow_trucco(float d, float p) {
+    int b = __float_as_int(fabsf(d));                          // bit di |d|
+    int L = b - BIAS_32;                                       // log2|d| · 2^23: esponente + mantissa
+    int r = __float2int_rz(fmaf((float)L, p, (float)BIAS_32)); // p · log2|d|, poi di nuovo bit
+    return __int_as_float(max(r, 0));                          // sotto lo zero: 0
 }
 __global__ void minkowski_cuda_trucco(float *A, float *B, float *C, int N, int M, int D, float p) {
     unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
@@ -135,7 +131,27 @@ __global__ void minkowski_cuda_trasposta_trucco(float *A, float *Bt, float *C, i
     }
 }
 
+__global__ void minkowski_cuda_trasposta_misto(float* A,  float*  Bt, float* C, int N, int M, int D, float p) {
+    int ix = blockIdx.x * blockDim.x + threadIdx.x;
+    int iy = blockIdx.y * blockDim.y + threadIdx.y;
 
+    if (ix < M && iy < N) {
+        const float* a = A + iy * D;
+        const float* b = Bt + ix;
+        float acc_sfu = 0.0f, acc_tr = 0.0f;
+        int k = 0;
+        for (; k + 1 < D; k += 2) {
+            const float d0 = a[k]     - b[k * M];
+            const float d1 = a[k + 1] - b[(k + 1) * M];
+            acc_sfu += __powf(fabsf(d0), p);          // termine k: SFU
+            acc_tr  += pow_trucco(d1, p);      // termine k + 1: unità intere
+        }
+
+    if (k < D)                                    // ultimo termine se D è dispari
+        acc_sfu += __powf(fabsf(a[k] - b[k * M]), p);
+        C[iy * M + ix] = acc_sfu +  acc_tr;
+    }
+}
 
 
 int main(int argc, char **argv) {
@@ -205,7 +221,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    srand(42);
+    srand(7);
 
     for (size_t x = 0; x < nA; x++) h_A[x] = (float)rand() / ((float)RAND_MAX + 1.0f);   // feature in [0, 1]
     for (size_t x = 0; x < nB; x++) h_B[x] = (float)rand() / ((float)RAND_MAX + 1.0f);
@@ -283,6 +299,8 @@ int main(int argc, char **argv) {
     CHECK(cudaGetLastError());
     CHECK(cudaDeviceSynchronize());
     iElaps = cpuSecond() - iStart;
+    printf("trasposta + minkowski_cuda_trasposta <<<(%d,%d), (%d,%d)>>> elapsed %f ms\n",
+           grid1.x, grid1.y, block1.x, block1.y, iElaps * 1000.0);
 
     // Copy kernel result from device to host
     CHECK(cudaMemcpy(h_C_cuda, d_C, nC * sizeof(float), cudaMemcpyDeviceToHost));
@@ -298,11 +316,25 @@ int main(int argc, char **argv) {
     CHECK(cudaGetLastError());
     CHECK(cudaDeviceSynchronize());
     iElaps = cpuSecond() - iStart;
-
+    printf("trasposta + minkowski_cuda_trasposta_trucco <<<(%d,%d), (%d,%d)>>> elapsed %f ms\n",
+           grid1.x, grid1.y, block1.x, block1.y, iElaps * 1000.0);
     // Copy kernel result from device to host
     CHECK(cudaMemcpy(h_C_cuda, d_C, nC * sizeof(float), cudaMemcpyDeviceToHost));
     checkResult(h_C_cpu, h_C_cuda, nC);
-;
+
+    // ----versione misto
+
+    iStart = cpuSecond();
+    trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
+    minkowski_cuda_trasposta_misto<<<grid1, block1>>>(d_A, d_Bt, d_C, N, M, D, p);
+    CHECK(cudaGetLastError());
+    CHECK(cudaDeviceSynchronize());
+    iElaps = cpuSecond() - iStart;
+    printf("trasposta + minkowski_cuda_trasposta_misto <<<(%d,%d), (%d,%d)>>> elapsed %f ms\n",
+           grid1.x, grid1.y, block1.x, block1.y, iElaps * 1000.0);
+
+    CHECK(cudaMemcpy(h_C_cuda, d_C, nC * sizeof(float), cudaMemcpyDeviceToHost));
+    checkResult(h_C_cpu, h_C_cuda, nC);
     // Free device memory
     CHECK(cudaFree(d_A));
     CHECK(cudaFree(d_B));
