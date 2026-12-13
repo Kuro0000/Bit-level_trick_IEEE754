@@ -8,6 +8,9 @@
 #define BIAS_32 ((int32_t)127 << 23)
 #define LP_MIN (-126 * (1 << 23))   // p * log2|d| limitato a -126: sotto, |d|^p e' ~0
 
+#define REPS_MAX 32
+
+#define TILE 32
 
 
 // Function to check CUDA errors
@@ -29,7 +32,7 @@ double cpuSecond() {
     return ((double)ts.tv_sec + (double)ts.tv_nsec * 1.e-9);
 }
 
-
+// versione sequenziale
 static void minkowski_cpu(const float *A, const float *B, float *C, int N, int M, int D, float p) {
     for (int i = 0; i < N; i++)
         for (int j = 0; j < M; j++) {
@@ -40,20 +43,7 @@ static void minkowski_cpu(const float *A, const float *B, float *C, int N, int M
         }
 }
 
-// Check if CPU and GPU results match
-void checkResult(float *hostRef, float *gpuRef, const int size) {
-    double epsilon = 1e-3;
-    bool match = 1;
-    for (int i = 0; i < size; i++) {
-        if (fabsf(hostRef[i] - gpuRef[i]) / hostRef[i] > epsilon) {
-            match = 0;
-            printf("Arrays do not match!\n");
-            printf("host %5.2f gpu %5.2f at current %d\n", hostRef[i], gpuRef[i], i);
-            break;
-        }
-    }
-    if (match) printf("Arrays match.\n\n");
-}
+// kernel CUDA per la trasposizione di una matrice
 __global__ void trasposta(float* const in, float*  out, int righe, int colonne) {
     __shared__ float tile[32][33];
     int x = blockIdx.x * 32 + threadIdx.x;
@@ -65,7 +55,7 @@ __global__ void trasposta(float* const in, float*  out, int righe, int colonne) 
     out[y * righe + x] = tile[threadIdx.x][threadIdx.y];
 }
 
-
+// versione CUDA naive
 __global__ void minkowski_cuda(float *A, float *B, float *C, int N, int M, int D, float p) {
     unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
     unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y; // indice su M (o N)
@@ -80,6 +70,7 @@ __global__ void minkowski_cuda(float *A, float *B, float *C, int N, int M, int D
     }
 }
 
+// versione CUDA con trasposta
 __global__ void minkowski_cuda_trasposta(float *A, float *Bt, float *C, int N, int M, int D, float p) {
     unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
     unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y; // indice su M (o N)
@@ -88,12 +79,37 @@ __global__ void minkowski_cuda_trasposta(float *A, float *Bt, float *C, int N, i
         unsigned int idx = iy * M + ix;
         float acc = 0;
         for(int k=0; k<D; k++) {
-            acc += __powf(fabs(A[iy * D +k] - Bt[k * M + ix]), p);
+            acc += __powf(fabsf(A[iy * D + k] - Bt[k * M + ix]), p);
         }
         C[idx] = acc;
     }
 }
 
+// versione CUDA con tiling
+__global__ void minkowski_cuda_tiled(const float *A, const float *B, float *C, int N, int M, int D, float p) {
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE + 1];
+
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int row  = blockIdx.y * TILE + ty;     // riga di A (n) per il calcolo
+    int col  = blockIdx.x * TILE + tx;     // riga di B (m) per il calcolo
+    int brow = blockIdx.x * TILE + ty;     // riga di B caricata da questo thread
+
+    float acc = 0.f;
+    for (int k0 = 0; k0 < D; k0 += TILE) {
+        As[ty][tx] = A[row * D + k0 + tx];          // = A[row][k0+tx]
+        Bs[ty][tx] = B[brow * D + k0 + tx];         // = B[brow][k0+tx]
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < TILE; k++)
+            acc += __powf(fabsf(As[ty][k] - Bs[tx][k]), p);
+        __syncthreads();
+    }
+    C[row * M + col] = acc;
+}
+
+// potenza con trucco: calcolo di |d|^p senza powf, usando logaritmo e esponenziale
 __device__ float pow_trucco(float d, float p) {
     int32_t b = __float_as_int(d) & 0x7FFFFFFF;   // bit di |d|
     if (b < 0x00800000)
@@ -106,6 +122,8 @@ __device__ float pow_trucco(float d, float p) {
 
     return __int_as_float(Lp + BIAS_32);
 }
+
+// versione CUDA con trucco
 __global__ void minkowski_cuda_trucco(float *A, float *B, float *C, int N, int M, int D, float p) {
     unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
     unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y; // indice su M (o N)
@@ -120,7 +138,7 @@ __global__ void minkowski_cuda_trucco(float *A, float *B, float *C, int N, int M
     }
 }
 
-
+// versione CUDA con trucco e trasposta
 __global__ void minkowski_cuda_trasposta_trucco(float *A, float *Bt, float *C, int N, int M, int D, float p) {
     unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
     unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y; // indice su M (o N)
@@ -129,59 +147,180 @@ __global__ void minkowski_cuda_trasposta_trucco(float *A, float *Bt, float *C, i
         unsigned int idx = iy * M + ix;
         float acc = 0;
         for(int k=0; k<D; k++) {
-            acc += pow_trucco(A[iy * D +k] - Bt[k * M + ix], p);
+            acc += pow_trucco(A[iy * D + k] - Bt[k * M + ix], p);
         }
         C[idx] = acc;
     }
 }
 
+// versione CUDA con trucco e tiling
+__global__ void minkowski_cuda_tiled_trucco(const float *A, const float *B, float *C, int N, int M, int D, float p) {
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE + 1];
+
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int row  = blockIdx.y * TILE + ty;     // riga di A (n) per il calcolo
+    int col  = blockIdx.x * TILE + tx;     // riga di B (m) per il calcolo
+    int brow = blockIdx.x * TILE + ty;     // riga di B caricata da questo thread
+
+    float acc = 0.f;
+    for (int k0 = 0; k0 < D; k0 += TILE) {
+        As[ty][tx] = A[row * D + k0 + tx];          // = A[row][k0+tx]
+        Bs[ty][tx] = B[brow * D + k0 + tx];         // = B[brow][k0+tx]
+        __syncthreads();
+
+        for (int k = 0; k < TILE; k++)
+            acc += pow_trucco(As[ty][k] - Bs[tx][k], p);
+        __syncthreads();
+    }
+    C[row * M + col] = acc;
+}
 
 
 
-int main(int argc, char **argv) {
-    printf("%s Starting...\n", argv[0]);
+// ---------------------------------------------------------------------------
+// Misura e accuratezza
+// ---------------------------------------------------------------------------
 
-    // Set CUDA device
-    int dev = 0;
-    cudaDeviceProp deviceProp;
-    CHECK(cudaGetDeviceProperties(&deviceProp, dev));
-    printf("Using Device %d: %s\n", dev, deviceProp.name);
-    CHECK(cudaSetDevice(dev));
-
-    int block_dim_x = 16;
-    int block_dim_y = 16;
-
-    int N = 1024;
-    int M = 1024;
-    int D = 256;
-    float p = 0.5f;
-    int reps = 5;
+// Errore relativo massimo rispetto al riferimento e percentuale di query con lo stesso vicino
+static void accuratezza(const float *C, const float *ref, int N, int M, double *emax) {
+    double e = 0;
+    for (size_t x = 0; x < (size_t)N * M; x++) {
+        if (isnan(C[x]) || isinf(C[x])) { *emax = INFINITY; return; }
+        double diff = fabs((double)C[x] - ref[x]);
+        double r = (ref[x] != 0.0f) ? diff / ref[x] : diff;   // punti identici: distanza 0
+        if (r > e) e = r;
+    }
+    *emax = e;
+}
 
 
-    // Check command line arguments
-    /*if (argc != 7) {
-        printf("Usage: %s <block_dim_x> <block_dim_y> <N> <M> <D>\n", argv[0]);
-        printf("Kernel types: CPU, 2D, 1D2D, 1D, 2D1D\n");
-        return 1;
+typedef struct {
+    float dist;
+    int idx;
+} Neighbor;
+
+static int cmp_neighbor(const void *a, const void *b) {
+    float da = ((const Neighbor *)a)->dist;
+    float db = ((const Neighbor *)b)->dist;
+    return (da > db) - (da < db);
+}
+
+// Estrae gli indici dei k vicini più prossimi per ognuna delle N query
+static void find_knn(const float *C, int N, int M, int k, int *knn_idx) {
+    if (k > M) k = M;
+    Neighbor *row = (Neighbor *)malloc((size_t)M * sizeof(Neighbor));
+    if (!row) {
+        fprintf(stderr, "Errore allocazione memoria in find_knn\n");
+        exit(1);
     }
 
-    // Parse command line arguments
-    int block_dim_x = (argc > 1) ?atoi(argv[2]);
-    int block_dim_y = (argc > 2) ?atoi(argv[3]);
+    for (int i = 0; i < N; i++) {
+        const float *dist_row = C + (size_t)i * M;
+        for (int j = 0; j < M; j++) {
+            row[j].dist = dist_row[j];
+            row[j].idx = j;
+        }
+        qsort(row, (size_t)M, sizeof(Neighbor), cmp_neighbor);
+        for (int r = 0; r < k; r++) {
+            knn_idx[(size_t)i * k + r] = row[r].idx;
+        }
+    }
+    free(row);
+}
 
-    int N = (argc > 4) ? atoi(argv[4]) : 1024;
-    int M = (argc > 5) ? atoi(argv[5]) : 1024;
-    int D = (argc > 6) ? atoi(argv[6]) : 256;
+// Calcola la Recall@k in percentuale (0.0 - 100.0) confrontando test_knn contro ref_knn
+static double calcola_recall(const int *ref_knn, const int *test_knn, int N, int k_stride, int k_eval) {
+    if (k_eval > k_stride) k_eval = k_stride;
+    size_t hits = 0;
+
+    for (int i = 0; i < N; i++) {
+        const int *ref_row = ref_knn + (size_t)i * k_stride;
+        const int *test_row = test_knn + (size_t)i * k_stride;
+
+        for (int a = 0; a < k_eval; a++) {
+            int target = ref_row[a];
+            for (int b = 0; b < k_eval; b++) {
+                if (test_row[b] == target) {
+                    hits++;
+                    break;
+                }
+            }
+        }
+    }
+    return 100.0 * (double)hits / ((size_t)N * k_eval);
+}
+
+
+
+typedef enum { V_CPU, V_CUDA, V_CUDA_TRUCCO, V_CUDA_TRASP, V_CUDA_TRASP_TRUCCO, V_CUDA_TILED, V_CUDA_TILED_TRUCCO } TipoV;
+
+typedef struct { const char *nome; TipoV tipo; } VersioneCuda;
+
+static const VersioneCuda versioni[] = {
+    {"cpu",                V_CPU},
+    {"cuda",               V_CUDA},
+    {"cuda_trucco",        V_CUDA_TRUCCO},
+    {"cuda_trasposta",     V_CUDA_TRASP},
+    {"cuda_trasp_trucco",  V_CUDA_TRASP_TRUCCO},
+    {"cuda_tiled",         V_CUDA_TILED},
+    {"cuda_tiled_trucco",  V_CUDA_TILED_TRUCCO},
+};
+#define NV ((int)(sizeof(versioni) / sizeof(versioni[0])))
+
+// Lancia la versione richiesta (sincronizza e controlla errori)
+static void lancia(TipoV t, float *d_A, float *d_B, float *d_Bt, float *d_C,
+                   int N, int M, int D, float p, dim3 grid, dim3 block,
+                   dim3 gridT, dim3 blockT, dim3 grid1, dim3 block1, dim3 grid2, dim3 block2) {
+    switch (t) {
+        case V_CUDA:
+            minkowski_cuda<<<grid, block>>>(d_A, d_B, d_C, N, M, D, p);
+            break;
+        case V_CUDA_TRUCCO:
+            minkowski_cuda_trucco<<<grid, block>>>(d_A, d_B, d_C, N, M, D, p);
+            break;
+        case V_CUDA_TRASP:
+            trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
+            minkowski_cuda_trasposta<<<grid1, block1>>>(d_A, d_Bt, d_C, N, M, D, p);
+            break;
+        case V_CUDA_TRASP_TRUCCO:
+            trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
+            minkowski_cuda_trasposta_trucco<<<grid1, block1>>>(d_A, d_Bt, d_C, N, M, D, p);
+            break;
+        case V_CUDA_TILED:
+            minkowski_cuda_tiled<<<grid2, block2>>>(d_A, d_B, d_C, N, M, D, p);
+            break;
+        case V_CUDA_TILED_TRUCCO:
+            minkowski_cuda_tiled_trucco<<<grid2, block2>>>(d_A, d_B, d_C, N, M, D, p);
+            break;
+        default: break;
+    }
+    CHECK(cudaGetLastError());
+    CHECK(cudaDeviceSynchronize());
+}
+
+int main(int argc, char **argv) {
+
+    int N = (argc > 1) ? atoi(argv[1]) : 1024;
+    int M = (argc > 2) ? atoi(argv[2]) : 1024;
+    int D = (argc > 3) ? atoi(argv[3]) : 256;
     float p = (argc > 4) ? (float)atof(argv[4]) : 0.5f;
-    int reps = (argc > 5) ? atoi(argv[5]) : 3;
+    int reps = (argc > 5) ? atoi(argv[5]) : 1;
+    int block_dim_x = (argc > 6) ? atoi(argv[6]) : 16;
+    int block_dim_y = (argc > 7) ? atoi(argv[7]) : 16;
     double termini = (double)N * M * D;
 
     if (N <= 0 || M <= 0 || D <= 0) {
         printf("N, M e D devono essere positivi.\n");
         return 1;
     }
-    if (D % SSE_DATA_LANE != 0) {
-        printf("D deve essere multiplo di %d.\n", SSE_DATA_LANE);
+    if (block_dim_x <= 0 || block_dim_y <= 0 || block_dim_x * block_dim_y > 1024) {
+        printf("Dimensioni del blocco non valide (x*y <= 1024).\n");
+        return 1;
+    }
+    // Vincoli delle versioni con trasposta (blockT 32x32, block1 32x8)
+    if (D % 32 != 0 || M % 32 != 0 || N % 8 != 0) {
+        printf("Servono D%%32==0, M%%32==0, N%%8==0 per le versioni con trasposta.\n");
         return 1;
     }
     if ((double)N * M > INT_MAX || (double)N * D > INT_MAX || (double)M * D > INT_MAX) {
@@ -190,133 +329,111 @@ int main(int argc, char **argv) {
     }
     if (reps < 1 || reps > REPS_MAX) reps = 3;
 
-    init_tabelle();*/
+    // Dispositivo CUDA
+    int dev = 0;
+    cudaDeviceProp deviceProp;
+    CHECK(cudaGetDeviceProperties(&deviceProp, dev));
+    CHECK(cudaSetDevice(dev));
+    printf("Device %d: %s\n\n", dev, deviceProp.name);
 
-    // Allocate host memory
     size_t nA = (size_t)N * D, nB = (size_t)M * D, nC = (size_t)N * M;
-    float *h_A = (float *)malloc(nA * sizeof(float));
-    float *h_B = (float *)malloc(nB * sizeof(float));
-    float *h_C_cpu = (float *)malloc(nC * sizeof(float));
-    float *h_C_cuda = (float *)malloc(nC * sizeof(float));
-    //float *h_C_cuda_trucco = (float *)malloc(nC * sizeof(float));
+    float *A = (float *)malloc(nA * sizeof(float));
+    float *B = (float *)malloc(nB * sizeof(float));
+    float *C_cpu = (float *)malloc(nC * sizeof(float));
+    float *C_variante = (float *)malloc(nC * sizeof(float));
 
-    if (!h_A || !h_B || !h_C_cpu || !h_C_cuda /*|| !h_C_cuda_trucco*/ ) {
+    if (!A || !B || !C_cpu || !C_variante) {
         printf("Memoria host insufficiente.\n");
         return 1;
     }
 
-    srand(42);
+    int K_MAX = 10;
+    int *knn_cpu = (int *)malloc((size_t)N * K_MAX * sizeof(int));
+    int *knn_variante = (int *)malloc((size_t)N * K_MAX * sizeof(int));
 
-    for (size_t x = 0; x < nA; x++) h_A[x] = (float)rand() / ((float)RAND_MAX + 1.0f);   // feature in [0, 1]
-    for (size_t x = 0; x < nB; x++) h_B[x] = (float)rand() / ((float)RAND_MAX + 1.0f);
-
-
-    /*double t0, t_cpu, t_cuda_pow, t_cuda_trucco;
-    double avg_t_cpu = 0, avg_t_cuda = 0, avg_t_cuda_trucco = 0;
-    double e_cuda_pow = 0, e_cuda_trucco = 0;
-    double avg_e_cuda_pow = 0, avg_e_cuda_trucco = 0;*/
-
-
-    // Add matrix on CPU
-    double iStart = cpuSecond();
-    minkowski_cpu(h_A, h_B, h_C_cpu, N, M, D, p);
-    double iElaps = cpuSecond() - iStart;
-    printf("minkowski_cpu elapsed %f s\n", iElaps);
-
-
-    // Allocate device memory
-    float *d_A, *d_B, *d_C, *d_Bt;
+    float *d_A, *d_B, *d_Bt, *d_C;
     CHECK(cudaMalloc((void **)&d_A, nA * sizeof(float)));
     CHECK(cudaMalloc((void **)&d_B, nB * sizeof(float)));
     CHECK(cudaMalloc((void **)&d_Bt, nB * sizeof(float)));
     CHECK(cudaMalloc((void **)&d_C, nC * sizeof(float)));
-    CHECK(cudaMemcpy(d_A, h_A, nA * sizeof(float), cudaMemcpyHostToDevice));
-    CHECK(cudaMemcpy(d_B, h_B, nB * sizeof(float), cudaMemcpyHostToDevice));
 
+    dim3 block(block_dim_x, block_dim_y);
+    dim3 grid((N + block.x - 1) / block.x, (M + block.y - 1) / block.y);
+    dim3 blockT(32, 32), gridT(D / 32, M / 32);
+    dim3 block1(32, 8),  grid1(M / 32, N / 8);
+    dim3 block2(32, 32), grid2(M / 32, N / 32);
 
-    // Define grid and block dimensions
-    dim3 block, grid;
-    block = dim3(block_dim_x, block_dim_y);
-    grid = dim3((N + block.x - 1) / block.x, (M + block.y - 1) / block.y);
+    double avg_t[NV] = {0}, avg_e[NV] = {0}, avg_r[NV] = {0};
+    double t0, t1, t_base = 0, err, rec10;
 
-   // Launch kernel
+    srand(5);
 
-    iStart = cpuSecond();
-    minkowski_cuda<<<grid, block>>>(d_A, d_B, d_C, N, M, D, p);
+    // Warm-up (inizializzazione contesto CUDA, esclusa dalle misure)
+    CHECK(cudaMemset(d_A, 0, nA * sizeof(float)));
+    CHECK(cudaMemset(d_B, 0, nB * sizeof(float)));
+    lancia(V_CUDA, d_A, d_B, d_Bt, d_C, N, M, D, p, grid, block, gridT, blockT, grid1, block1, grid2, block2);
 
-    CHECK(cudaDeviceSynchronize());
-    iElaps = cpuSecond() - iStart;
-    printf("minkowski_cuda <<<(%d,%d), (%d,%d)>>> elapsed %f sec\n", grid.x, grid.y, block.x, block.y, iElaps);
+    printf("%-18s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
+    printf("-------------------------------------------------------------------------------\n");
 
-    // Copy kernel result from device to host
-    CHECK(cudaMemcpy(h_C_cuda, d_C, nC * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < reps; i++) {
+        for (size_t x = 0; x < nA; x++) A[x] = (float)rand() / ((float)RAND_MAX + 1.0f);   // feature in [0, 1]
+        for (size_t x = 0; x < nB; x++) B[x] = (float)rand() / ((float)RAND_MAX + 1.0f);
 
-    // Check result
-    checkResult(h_C_cpu, h_C_cuda, nC);
+        CHECK(cudaMemcpy(d_A, A, nA * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(d_B, B, nB * sizeof(float), cudaMemcpyHostToDevice));
 
-  //---versione con trucco
+        for (int v = 0; v < NV; v++) {
+            int baseline = (v == 0);
+            float *C_out = baseline ? C_cpu : C_variante;
+            int *knn_out = baseline ? knn_cpu : knn_variante;
 
-    iStart = cpuSecond();
-    minkowski_cuda_trucco<<<grid, block>>>(d_A, d_B, d_C, N, M, D, p);
+            if (versioni[v].tipo == V_CPU) {
+                t0 = cpuSecond();
+                minkowski_cpu(A, B, C_out, N, M, D, p);
+                t1 = cpuSecond() - t0;
+            } else {
+                t0 = cpuSecond();
+                lancia(versioni[v].tipo, d_A, d_B, d_Bt, d_C, N, M, D, p,
+                       grid, block, gridT, blockT, grid1, block1, grid2, block2);
+                t1 = cpuSecond() - t0;
+                CHECK(cudaMemcpy(C_out, d_C, nC * sizeof(float), cudaMemcpyDeviceToHost));
+            }
 
-    CHECK(cudaDeviceSynchronize());
-    iElaps = cpuSecond() - iStart;
-    printf("minkowski_cuda <<<(%d,%d), (%d,%d)>>> elapsed %f sec\n", grid.x, grid.y, block.x, block.y, iElaps);
+            if (baseline) {
+                t_base = t1;
+                err = 0.0;
+                rec10 = 100.0;
+                find_knn(C_out, N, M, K_MAX, knn_out);
+            } else {
+                accuratezza(C_out, C_cpu, N, M, &err);
+                find_knn(C_out, N, M, K_MAX, knn_out);
+                rec10 = calcola_recall(knn_cpu, knn_out, N, K_MAX, 10);
+            }
 
-    // Copy kernel result from device to host
-    CHECK(cudaMemcpy(h_C_cuda, d_C, nC * sizeof(float), cudaMemcpyDeviceToHost));
+            avg_t[v] += t1;
+            avg_e[v] += err;
+            avg_r[v] += rec10;
+            printf("%-18s %11.3f %8.2fx %12.3f %14.2e %10.3f\n",
+                   versioni[v].nome, t1, t_base / t1, termini / t1 / 1e9, err, rec10);
+        }
+    }
 
-    // Check result
-    checkResult(h_C_cpu, h_C_cuda, nC);
+    for (int v = 0; v < NV; v++) {
+        avg_t[v] /= reps;
+        avg_e[v] /= reps;
+        avg_r[v] /= reps;
+    }
 
-    //----- Versione memoria
+    printf("\nMEDIA su %d ripetizioni\n", reps);
+    printf("%-18s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
+    printf("-------------------------------------------------------------------------------\n");
 
-    dim3 blockT(32, 32);
-    dim3 gridT(D/32, M/32);
+    for (int v = 0; v < NV; v++)
+        printf("%-18s %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, avg_t[v], avg_t[0] / avg_t[v], termini / avg_t[v] / 1e9, avg_e[v], avg_r[v]);
 
-    dim3 block1(32, 8);
-    dim3 grid1(M/32, N/8);
-
-    iStart = cpuSecond();
-    trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
-    minkowski_cuda_trasposta<<<grid1, block1>>>(d_A, d_Bt, d_C, N,M, D, p);
-    CHECK(cudaGetLastError());
-    CHECK(cudaDeviceSynchronize());
-    iElaps = cpuSecond() - iStart;
-
-    // Copy kernel result from device to host
-    CHECK(cudaMemcpy(h_C_cuda, d_C, nC * sizeof(float), cudaMemcpyDeviceToHost));
-    checkResult(h_C_cpu, h_C_cuda, nC);
-
-    //----- Versione memoria con trucco
-
-
-
-    iStart = cpuSecond();
-    trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
-    minkowski_cuda_trasposta_trucco<<<grid1, block1>>>(d_A, d_Bt, d_C, N,M, D, p);
-    CHECK(cudaGetLastError());
-    CHECK(cudaDeviceSynchronize());
-    iElaps = cpuSecond() - iStart;
-
-    // Copy kernel result from device to host
-    CHECK(cudaMemcpy(h_C_cuda, d_C, nC * sizeof(float), cudaMemcpyDeviceToHost));
-    checkResult(h_C_cpu, h_C_cuda, nC);
-;
-    // Free device memory
-    CHECK(cudaFree(d_A));
-    CHECK(cudaFree(d_B));
-    CHECK(cudaFree(d_C));
-    CHECK(cudaFree(d_Bt));
-
-    // Free host memory
-    free(h_A);
-    free(h_B);
-    free(h_C_cpu);
-    free(h_C_cuda);
-
-    // Reset CUDA device
+    CHECK(cudaFree(d_A)); CHECK(cudaFree(d_B)); CHECK(cudaFree(d_Bt)); CHECK(cudaFree(d_C));
+    free(A); free(B); free(C_cpu); free(C_variante); free(knn_cpu); free(knn_variante);
     CHECK(cudaDeviceReset());
-
     return 0;
 }
