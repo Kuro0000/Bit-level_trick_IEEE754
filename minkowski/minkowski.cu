@@ -15,6 +15,17 @@
 
 #define TILE 32
 
+// log2(1.5+f) ~ L0 + f(L1 + f(L2 + f L3)),  f in [-0.5,0.5]   (err. max assoluto 6.4e-4)
+#define L0  0.585576082f
+#define L1  0.960437824f
+#define L2 -0.339755860f
+#define L3  0.158248703f
+// 2^f ~ E0 + f(E1 + f(E2 + f E3)),           f in [-0.5,0.5]   (err. max relativo 7.5e-5)
+#define E0  0.999928074f
+#define E1  0.693260985f
+#define E2  0.242611122f
+#define E3  0.0551716691f
+#define MAGIC 12582912.0f                      // 1.5 * 2^23
 
 // Function to check CUDA errors
 #define CHECK(call) \
@@ -104,7 +115,6 @@ __global__ void minkowski_cuda_tiled(const float *A, const float *B, float *C, i
         Bs[ty][tx] = B[brow * D + k0 + tx];         // = B[brow][k0+tx]
         __syncthreads();
 
-        #pragma unroll
         for (int k = 0; k < TILE; k++)
             acc += __powf(fabsf(As[ty][k] - Bs[tx][k]), p);
         __syncthreads();
@@ -263,6 +273,86 @@ __global__ void minkowski_cuda_trasposta_misto_fx(float *A, float *Bt, float *C,
     }
 }
 
+// cpu con polinomio, senza powf e fabsf
+__device__ __forceinline__ float pow_trucco_poly(float d, float p) {
+    unsigned b = __float_as_uint(fabsf(d));
+    int      e  = (int)(b >> 23) - 127;                      // parte intera
+    unsigned mb = (b & 0x007fffffu) | 0x3f800000u;           // 1+m in [1,2)
+    //0x3f800000u fissa l'esponente a 127, al calcolo del bias 127-127=0
+    float m = __uint_as_float(mb);
+    float f = m - 1.5f; //valore tra -0.5 e 0-5 per i coefficienti
+    float q = fmaf(fmaf(fmaf(L3, f, L2), f, L1), f, L0);     // 3 fma ??
+
+    float x = ((float)e + q) * p; // ((e − 127)+log2⁡(1+m)) * p
+    x = fmaxf(x, -125.0f);
+
+    float t = x + MAGIC;  // arrotonda x a n facendo 1.5<<23, prima per trovare i coefficienti sottraevamo, ora lo sommiamo scalandolo
+    f = x - (t - MAGIC); // f in [-0.5,0.5], troviamo il margine creato con la somma di 1.5<<23
+
+    q = fmaf(fmaf(fmaf(E3, f, E2), f, E1), f, E0);     // 3 FMA ??
+    unsigned qb = __float_as_uint(q) + (__float_as_uint(t) << 23);   // somma n all'esponente
+
+    return __uint_as_float(qb);
+}
+
+__global__ void minkowski_cuda_trasposta_poly(float *A, float *Bt, float *C, int N, int M, int D, float p) {
+    unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
+    unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y; // indice su M (o N)
+
+    if (ix < M && iy < N) {
+        unsigned int idx = iy * M + ix;
+        float acc = 0;
+        for(int k=0; k<D; k++) {
+            acc += pow_trucco_poly(A[iy * D + k] - Bt[k * M + ix], p);
+        }
+        C[idx] = acc;
+    }
+}
+
+// versione CUDA con trucco in virgola fissa e tiling
+__global__ void minkowski_cuda_tiled_poly(const float *A, const float *B, float *C, int N, int M, int D, float p) {
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE + 1];
+
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int row  = blockIdx.y * TILE + ty;     // riga di A (n) per il calcolo
+    int col  = blockIdx.x * TILE + tx;     // riga di B (m) per il calcolo
+    int brow = blockIdx.x * TILE + ty;     // riga di B caricata da questo thread
+
+    float acc = 0.f;
+    for (int k0 = 0; k0 < D; k0 += TILE) {
+        As[ty][tx] = A[row * D + k0 + tx];          // = A[row][k0+tx]
+        Bs[ty][tx] = B[brow * D + k0 + tx];         // = B[brow][k0+tx]
+        __syncthreads();
+
+        for (int k = 0; k < TILE; k++)
+            acc += pow_trucco_poly(As[ty][k] - Bs[tx][k], p);
+        __syncthreads();
+    }
+    C[row * M + col] = acc;
+}
+
+// versione CUDA mista con trucco in virgola fissa: un termine con la SFU
+__global__ void minkowski_cuda_trasposta_misto_poly(float *A, float *Bt, float *C, int N, int M, int D, float p) {
+    int ix = blockIdx.x * blockDim.x + threadIdx.x;
+    int iy = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (ix < M && iy < N) {
+        const float *a = A + iy * D;
+        const float *b = Bt + ix;
+        float acc_sfu = 0.0f, acc_tr = 0.0f;
+        int k = 0;
+        for (; k + 1 < D; k += 2) {
+            const float d0 = a[k]     - b[k * M];
+            const float d1 = a[k + 1] - b[(k + 1) * M];
+            acc_sfu += __powf(fabsf(d0), p);     // termine k: SFU
+            acc_tr  += pow_trucco_poly(d1, p);     // termine k + 1: trucco
+        }
+        if (k < D)                               // ultimo termine se D e' dispari
+            acc_sfu += __powf(fabsf(a[k] - b[k * M]), p);
+        C[iy * M + ix] = acc_sfu + acc_tr;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Misura e accuratezza
@@ -339,7 +429,7 @@ static double calcola_recall(const int *ref_knn, const int *test_knn, int N, int
 
 
 
-typedef enum { V_CPU, V_CUDA, V_CUDA_TRUCCO, V_CUDA_TRASP, V_CUDA_TRASP_TRUCCO, V_CUDA_TILED, V_CUDA_TILED_TRUCCO, V_CUDA_TRASP_MISTO, V_CUDA_TRASP_FX, V_CUDA_TILED_FX, V_CUDA_TRASP_MISTO_FX } TipoV;
+typedef enum { V_CPU, V_CUDA, V_CUDA_TRUCCO, V_CUDA_TRASP, V_CUDA_TRASP_TRUCCO, V_CUDA_TILED, V_CUDA_TILED_TRUCCO, V_CUDA_TRASP_MISTO, V_CUDA_TRASP_FX, V_CUDA_TILED_FX, V_CUDA_TRASP_MISTO_FX, V_CUDA_TRASP_POLY, V_CUDA_TILED_POLY, V_CUDA_TRASP_MISTO_POLY  } TipoV;
 
 typedef struct { const char *nome; TipoV tipo; } VersioneCuda;
 
@@ -355,6 +445,9 @@ static const VersioneCuda versioni[] = {
     {"cuda_trasp_fx",      V_CUDA_TRASP_FX},
     {"cuda_tiled_fx",      V_CUDA_TILED_FX},
     {"cuda_misto_fx",      V_CUDA_TRASP_MISTO_FX},
+    {"cuda_trasp_poly",      V_CUDA_TRASP_POLY},
+    {"cuda_tiled_poly",      V_CUDA_TILED_POLY},
+    {"cuda_misto_poly",      V_CUDA_TRASP_MISTO_POLY},
 };
 #define NV ((int)(sizeof(versioni) / sizeof(versioni[0])))
 
@@ -397,6 +490,17 @@ static void lancia(TipoV t, float *d_A, float *d_B, float *d_Bt, float *d_C,
         case V_CUDA_TRASP_MISTO_FX:
             trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
             minkowski_cuda_trasposta_misto_fx<<<grid1, block1>>>(d_A, d_Bt, d_C, N, M, D, p);
+            break;
+        case V_CUDA_TRASP_POLY:
+            trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
+            minkowski_cuda_trasposta_poly<<<grid1, block1>>>(d_A, d_Bt, d_C, N, M, D, p);
+            break;
+        case V_CUDA_TILED_POLY:
+            minkowski_cuda_tiled_poly<<<grid2, block2>>>(d_A, d_B, d_C, N, M, D, p);
+            break;
+        case V_CUDA_TRASP_MISTO_POLY:
+            trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
+            minkowski_cuda_trasposta_misto_poly<<<grid1, block1>>>(d_A, d_Bt, d_C, N, M, D, p);
             break;
         default: break;
     }
