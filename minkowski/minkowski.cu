@@ -209,7 +209,7 @@ __global__ void minkowski_cuda_trasposta_misto(float *A, float *Bt, float *C, in
 __device__ __forceinline__ float pow_trucco_fx(float d, float p) {
     int b = __float_as_int(fabsf(d));
     int L = b - BIAS_32;
-    int r = __mulhi(L, __float2int_rn(p * 1073741824.0f)) * 4 + BIAS_32;
+    int r = (__mulhi(L, __float2int_rn(p * 1073741824.0f)) << 2) + BIAS_32;
     return __int_as_float(max(r, 0));
 }
 
