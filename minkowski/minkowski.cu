@@ -146,66 +146,6 @@ __global__ void minkowski_cuda_trucco(float *A, float *B, float *C, int N, int M
     }
 }
 
-// versione CUDA con trucco e trasposta
-__global__ void minkowski_cuda_trasposta_trucco(float *A, float *Bt, float *C, int N, int M, int D, float p) {
-    unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
-    unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y; // indice su M (o N)
-
-    if (ix < M && iy < N) {
-        unsigned int idx = iy * M + ix;
-        float acc = 0;
-        for(int k=0; k<D; k++) {
-            acc += pow_trucco(A[iy * D + k] - Bt[k * M + ix], p);
-        }
-        C[idx] = acc;
-    }
-}
-
-// versione CUDA con trucco e tiling
-__global__ void minkowski_cuda_tiled_trucco(const float *A, const float *B, float *C, int N, int M, int D, float p) {
-    __shared__ float As[TILE][TILE];
-    __shared__ float Bs[TILE][TILE + 1];
-
-    int tx = threadIdx.x, ty = threadIdx.y;
-    int row  = blockIdx.y * TILE + ty;     // riga di A (n) per il calcolo
-    int col  = blockIdx.x * TILE + tx;     // riga di B (m) per il calcolo
-    int brow = blockIdx.x * TILE + ty;     // riga di B caricata da questo thread
-
-    float acc = 0.f;
-    for (int k0 = 0; k0 < D; k0 += TILE) {
-        As[ty][tx] = A[row * D + k0 + tx];          // = A[row][k0+tx]
-        Bs[ty][tx] = B[brow * D + k0 + tx];         // = B[brow][k0+tx]
-        __syncthreads();
-
-        for (int k = 0; k < TILE; k++)
-            acc += pow_trucco(As[ty][k] - Bs[tx][k], p);
-        __syncthreads();
-    }
-    C[row * M + col] = acc;
-}
-
-// versione CUDA mista: un termine con la SFU
-__global__ void minkowski_cuda_trasposta_misto(float *A, float *Bt, float *C, int N, int M, int D, float p) {
-    int ix = blockIdx.x * blockDim.x + threadIdx.x;
-    int iy = blockIdx.y * blockDim.y + threadIdx.y;
-
-    if (ix < M && iy < N) {
-        const float *a = A + iy * D;
-        const float *b = Bt + ix;
-        float acc_sfu = 0.0f, acc_tr = 0.0f;
-        int k = 0;
-        for (; k + 1 < D; k += 2) {
-            const float d0 = a[k]     - b[k * M];
-            const float d1 = a[k + 1] - b[(k + 1) * M];
-            acc_sfu += __powf(fabsf(d0), p);     // termine k: SFU
-            acc_tr  += pow_trucco(d1, p);        // termine k + 1: trucco
-        }
-        if (k < D)                               // ultimo termine se D e' dispari
-            acc_sfu += __powf(fabsf(a[k] - b[k * M]), p);
-        C[iy * M + ix] = acc_sfu + acc_tr;
-    }
-}
-
 __device__ __forceinline__ float pow_trucco_fx(float d, float p) {
     int b = __float_as_int(fabsf(d));
     int L = b - BIAS_32;
@@ -429,19 +369,16 @@ static double calcola_recall(const int *ref_knn, const int *test_knn, int N, int
 
 
 
-typedef enum { V_CPU, V_CUDA, V_CUDA_TRUCCO, V_CUDA_TRASP, V_CUDA_TRASP_TRUCCO, V_CUDA_TILED, V_CUDA_TILED_TRUCCO, V_CUDA_TRASP_MISTO, V_CUDA_TRASP_FX, V_CUDA_TILED_FX, V_CUDA_TRASP_MISTO_FX, V_CUDA_TRASP_POLY, V_CUDA_TILED_POLY, V_CUDA_TRASP_MISTO_POLY  } TipoV;
+typedef enum { V_CPU, V_CUDA, V_CUDA_TRASP, V_CUDA_TILED, V_CUDA_TRUCCO, V_CUDA_TRASP_FX, V_CUDA_TILED_FX, V_CUDA_TRASP_MISTO_FX, V_CUDA_TRASP_POLY, V_CUDA_TILED_POLY, V_CUDA_TRASP_MISTO_POLY  } TipoV;
 
 typedef struct { const char *nome; TipoV tipo; } VersioneCuda;
 
 static const VersioneCuda versioni[] = {
     {"cpu",                V_CPU},
     {"cuda",               V_CUDA},
-    {"cuda_trucco",        V_CUDA_TRUCCO},
     {"cuda_trasposta",     V_CUDA_TRASP},
-    {"cuda_trasp_trucco",  V_CUDA_TRASP_TRUCCO},
     {"cuda_tiled",         V_CUDA_TILED},
-    {"cuda_tiled_trucco",  V_CUDA_TILED_TRUCCO},
-    {"cuda_trasp_misto",   V_CUDA_TRASP_MISTO},
+    {"cuda_trucco",         V_CUDA_TRUCCO},
     {"cuda_trasp_fx",      V_CUDA_TRASP_FX},
     {"cuda_tiled_fx",      V_CUDA_TILED_FX},
     {"cuda_misto_fx",      V_CUDA_TRASP_MISTO_FX},
@@ -466,19 +403,8 @@ static void lancia(TipoV t, float *d_A, float *d_B, float *d_Bt, float *d_C,
             trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
             minkowski_cuda_trasposta<<<grid1, block1>>>(d_A, d_Bt, d_C, N, M, D, p);
             break;
-        case V_CUDA_TRASP_TRUCCO:
-            trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
-            minkowski_cuda_trasposta_trucco<<<grid1, block1>>>(d_A, d_Bt, d_C, N, M, D, p);
-            break;
         case V_CUDA_TILED:
             minkowski_cuda_tiled<<<grid2, block2>>>(d_A, d_B, d_C, N, M, D, p);
-            break;
-        case V_CUDA_TILED_TRUCCO:
-            minkowski_cuda_tiled_trucco<<<grid2, block2>>>(d_A, d_B, d_C, N, M, D, p);
-            break;
-        case V_CUDA_TRASP_MISTO:
-            trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
-            minkowski_cuda_trasposta_misto<<<grid1, block1>>>(d_A, d_Bt, d_C, N, M, D, p);
             break;
         case V_CUDA_TRASP_FX:
             trasposta<<<gridT, blockT>>>(d_B, d_Bt, M, D);
