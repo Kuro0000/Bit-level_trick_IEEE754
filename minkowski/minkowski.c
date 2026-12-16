@@ -91,9 +91,7 @@ static void init_tabelle(void) {
 // ---------------------------------------------------------------------------
 // CPU sequenziale
 // ---------------------------------------------------------------------------
-
-// CPU con log2 e exp2, senza powf e fabsf
-static inline float pow_cpu_log(float d, float p) {
+static inline float pow_cpu_log_sub(float d, float p) {
     int32_t b;
     memcpy(&b, &d, sizeof b);
     b &= 0x7FFFFFFF;      // bit di |d|
@@ -118,32 +116,43 @@ static inline float pow_cpu_log(float d, float p) {
     memcpy(&scale, &scale_bits, sizeof scale);
     return y * scale;
 }
+// CPU con log2 e exp2, senza powf e fabsf
+static inline float pow_cpu_log(float d, float p) {
+    int32_t b;
+    memcpy(&b, &d, sizeof b);
+    b &= 0x7FFFFFFF;      // bit di |d|
+        if (b == 0)
+            return 0.0f;
+    int32_t L = b - BIAS_32;
+    int32_t Lp = (int32_t)((float)L * p);        // 1.0f in bit IEEE 754 (E = 127)
+    if (Lp < LP_MIN) {
+        Lp = LP_MIN;
+    }
+
+    int32_t r = Lp + BIAS_32;
+    float y;
+    memcpy(&y, &r, sizeof y);
+    return y;
+}
 
 // CPU con tabelle di correzione, senza powf e fabsf
 static inline float pow_cpu_tab(float d, float p) {
     int32_t b;
     memcpy(&b, &d, sizeof b);
     b &= 0x7FFFFFFF;      // bit di |d|
-    if (b < 0x00800000) {
-        if (b == 0)
+    if (b == 0)
             return 0.0f;
-        float temp = (float)b;
-        memcpy(&b, &temp, sizeof b);
-        b -= 149 << 23;
-    }
     int32_t L = b + h_log[RIGA(b)];
     int32_t Lp = (int32_t)((float)L * p);
     int32_t scale_bits = BIAS_32;               // 1.0f in bit IEEE 754 (E = 127)
     if (Lp < LP_MIN) {
-        Lp += 64 << 23;
-        scale_bits -= 64 << 23;
+        Lp = LP_MIN;
     }
 
     int32_t r = Lp + h_exp[RIGA(Lp)];
-    float y, scale;
+    float y;
     memcpy(&y, &r, sizeof y);
-    memcpy(&scale, &scale_bits, sizeof scale);
-    return y * scale;
+    return y;
 }
 
 // CPU con polinomio, senza powf e fabsf
@@ -151,12 +160,8 @@ static inline float pow_cpu_poly(float d, float p) {
     uint32_t b;
     memcpy(&b, &d, sizeof b);
     b &= 0x7FFFFFFFu;
-    if (b < 0x00800000) {
-        if (b == 0)
+    if (b == 0) {
             return 0.0f;
-        float temp = (float)b;
-        memcpy(&b, &temp, sizeof b);
-        b -= 149 << 23;
     }
     int32_t  e  = (int32_t)(b >> 23) - 127;                  // parte intera
     uint32_t mb = (b & 0x007FFFFFu) | 0x3F800000u;           // 1+M in [1,2)
@@ -168,13 +173,9 @@ static inline float pow_cpu_poly(float d, float p) {
 
     float x = ((float)e + q) * p; // ((E − 127)+log2⁡(1+M)) * p
 
-    float scale = 1.0f;
-    if (x < -125.0f) {
-        x += 64.0f;
-        // 0x1F800000u è il float 2^-64 (esponente: 127 - 64 = 63)
-        uint32_t sc_bits = 0x1F800000u;
-        memcpy(&scale, &sc_bits, sizeof scale);
-    }
+    if (x < -125.0f)
+            x = -125.0f;
+
     if (x >  126.0f) x =  126.0f;
 
     float t = x + MAGIC;  // arrotonda x a n facendo 1.5<<23, prima per trovare i coefficienti sottraevamo, ora lo sommiamo scalandolo
@@ -187,7 +188,7 @@ static inline float pow_cpu_poly(float d, float p) {
     qb += tb << 23;                                          // somma n all'esponente
     memcpy(&q, &qb, sizeof q);
 
-    return q *scale;
+    return q;
 }
 
 static void minkowski_sequenziale(const float *A, const float *B, float *C, int N, int M, int D, float p, Metodo metodo) {
@@ -210,7 +211,7 @@ static void minkowski_sequenziale(const float *A, const float *B, float *C, int 
                         break;
                 }
             }
-                
+
             C[i * M + j] = acc;
         }
 }
