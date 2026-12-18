@@ -1,16 +1,11 @@
 // Matrice delle distanze di Minkowski su CPU, con e senza il trucco dei bit IEEE 754
 //
-//     C[i][j] = somma_k |A[i][k] - B[j][k]|^p        A: N query x D feature, B: M punti x D feature
+// C[i][j] = somma_k |A[i][k] - B[j][k]|^p        A: N x D, B: M x D     (p > 0)
 //
-// E' la distanza L_p elevata alla p, usata per k-NN e clustering con p frazionario (per il k-NN
-// la radice 1/p finale non serve, perche' non cambia l'ordine dei vicini).
-// La struttura e' quella della moltiplicazione tra matrici C = A * B^T, in cui il prodotto
-// diventa |a - b|^p.
-//
-// Uso:           ./minkowski [N] [M] [D] [p] [reps]     default: 1024 1024 256 0.5 3
-//                N, M, D multipli di 32
+// gcc -O3 -mavx2 -mfma minkowski.c -o minkowski -lm
+// ./minkowski [N] [M] [D] [p] [reps] [BJ]     default: 1024 1024 256 0.5 5 16
 
-#include <emmintrin.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -18,17 +13,21 @@
 #include <limits.h>
 #include <math.h>
 #include <immintrin.h>
-#include <x86intrin.h>
 #include <time.h>
 
 
-#define SSE_DATA_LANE 8
+// ***************************************************************************
+// Costanti, versioni, tabelle
+// ***************************************************************************
+#define AVX_LANES 8                 // float per registro AVX
 
 #define K 7                         // bit delle tabelle di correzione: 2^K = 128 voci
 #define NT (1 << K)
 #define BIAS_32 ((int32_t)127 << 23)
 #define LP_MIN (-126 * (1 << 23))   // p * log2|d| limitato a -126: sotto, |d|^p e' ~0
 #define REPS_MAX 32
+#define BJ_DEFAULT 16               // colonne di B per tile
+#define K_MAX 10
 
 // log2(1.5+f) ~ L0 + f(L1 + f(L2 + f L3)),  f in [-0.5,0.5]   (err. max assoluto 6.4e-4)
 #define L0  0.585576082f
@@ -43,37 +42,13 @@
 #define MAGIC 12582912.0f                      // 1.5 * 2^23
 
 
-typedef enum { M_STD, M_LOG, M_TAB, M_POLY } Metodo;
-
-typedef struct {
-    const char *nome;
-    int simd;       // 0 = sequenziale, 1 = SIMD
-    Metodo metodo;
-} Versione;
-
-static const Versione versioni[] = {
-    {"CPU standard",     0, M_STD},   // baseline: deve restare in posizione 0
-    {"CPU log",          0, M_LOG},
-    {"CPU tabelle",      0, M_TAB},
-    {"CPU polinomiale",  0, M_POLY},
-    {"SIMD log",         1, M_LOG},
-    {"SIMD tabella",     1, M_TAB},
-    {"SIMD polinomiale", 1, M_POLY},
-};
-#define NV (int)(sizeof(versioni) / sizeof(versioni[0]))
-
-
-double cpuSecond() {
+static double cpuSecond(void) {
     struct timespec ts;
     timespec_get(&ts, TIME_UTC);
     return ((double)ts.tv_sec + (double)ts.tv_nsec * 1.e-9);
 }
 
-// ---------------------------------------------------------------------------
-// Tabelle di correzione (centro della cella, come nei vostri file), con il BIAS gia' incluso:
-//   log2:  L = bit(|d|) + tab_log[r] = (bit(|d|) - BIAS) + Elog[r]     -> log2|d| * 2^23
-//   exp2:  bit(risultato) = Lp + tab_exp[r] = Lp + BIAS + Eexp[r]
-// ---------------------------------------------------------------------------
+// Tabelle di correzione, con il BIAS gia' incluso
 static int32_t h_log[NT], h_exp[NT];
 
 static void init_tabelle(void) {
@@ -88,9 +63,16 @@ static void init_tabelle(void) {
 #define RIGA(x) (((x) >> (23 - K)) & (NT - 1))
 
 
-// ---------------------------------------------------------------------------
-// CPU sequenziale
-// ---------------------------------------------------------------------------
+// ***************************************************************************
+// pow scalare
+// ***************************************************************************
+
+// Standard, con powf e fabsf
+static inline float pow_cpu_std(float d, float p) {
+    return powf(fabsf(d), p);
+}
+
+// log2 ed exp2 approssimati, senza powf e fabsf, variante con gestione dei subnormali
 static inline float pow_cpu_log_sub(float d, float p) {
     int32_t b;
     memcpy(&b, &d, sizeof b);
@@ -104,8 +86,10 @@ static inline float pow_cpu_log_sub(float d, float p) {
     }
     int32_t L = b - BIAS_32;
     int32_t Lp = (int32_t)((float)L * p);
-    int32_t scale_bits = BIAS_32;               // 1.0f in bit IEEE 754 (E = 127)
+    int32_t scale_bits = BIAS_32;
     if (Lp < LP_MIN) {
+        if (Lp < (-149 * (1 << 23)))   // sotto 2^-149 non e' rappresentabile neanche come subnormale
+            return 0.0f;
         Lp += 64 << 23;
         scale_bits -= 64 << 23;
     }
@@ -116,18 +100,16 @@ static inline float pow_cpu_log_sub(float d, float p) {
     memcpy(&scale, &scale_bits, sizeof scale);
     return y * scale;
 }
-// CPU con log2 e exp2, senza powf e fabsf
+
+// log2 ed exp2 approssimati, senza powf e fabsf
 static inline float pow_cpu_log(float d, float p) {
     int32_t b;
     memcpy(&b, &d, sizeof b);
-    b &= 0x7FFFFFFF;      // bit di |d|
-        if (b == 0)
-            return 0.0f;
+    b &= 0x7FFFFFFF;
+    if (b == 0) return 0.0f;
     int32_t L = b - BIAS_32;
-    int32_t Lp = (int32_t)((float)L * p);        // 1.0f in bit IEEE 754 (E = 127)
-    if (Lp < LP_MIN) {
-        Lp = LP_MIN;
-    }
+    int32_t Lp = (int32_t)((float)L * p);
+    if (Lp < LP_MIN) Lp = LP_MIN;
 
     int32_t r = Lp + BIAS_32;
     float y;
@@ -135,19 +117,15 @@ static inline float pow_cpu_log(float d, float p) {
     return y;
 }
 
-// CPU con tabelle di correzione, senza powf e fabsf
+// Con tabelle di correzione
 static inline float pow_cpu_tab(float d, float p) {
     int32_t b;
     memcpy(&b, &d, sizeof b);
-    b &= 0x7FFFFFFF;      // bit di |d|
-    if (b == 0)
-            return 0.0f;
+    b &= 0x7FFFFFFF;
+    if (b == 0) return 0.0f;
     int32_t L = b + h_log[RIGA(b)];
     int32_t Lp = (int32_t)((float)L * p);
-    int32_t scale_bits = BIAS_32;               // 1.0f in bit IEEE 754 (E = 127)
-    if (Lp < LP_MIN) {
-        Lp = LP_MIN;
-    }
+    if (Lp < LP_MIN) Lp = LP_MIN;
 
     int32_t r = Lp + h_exp[RIGA(Lp)];
     float y;
@@ -155,74 +133,43 @@ static inline float pow_cpu_tab(float d, float p) {
     return y;
 }
 
-// CPU con polinomio, senza powf e fabsf
+// Con polinomi minimax
 static inline float pow_cpu_poly(float d, float p) {
     uint32_t b;
     memcpy(&b, &d, sizeof b);
     b &= 0x7FFFFFFFu;
-    if (b == 0) {
-            return 0.0f;
-    }
+    if (b == 0) return 0.0f;
     int32_t  e  = (int32_t)(b >> 23) - 127;                  // parte intera
     uint32_t mb = (b & 0x007FFFFFu) | 0x3F800000u;           // 1+M in [1,2)
-    //0x3F800000u fissa l'esponente a 127, al calcolo del bias 127-127=0
     float m;
     memcpy(&m, &mb, sizeof m);
-    float f = m - 1.5f; //valore tra -0.5 e 0-5 per i coefficienti
-    float q = fmaf(fmaf(fmaf(L3, f, L2), f, L1), f, L0);     // 3 FMA ??
+    float f = m - 1.5f;                                      // f in [-0.5, 0.5]
+    float q = fmaf(fmaf(fmaf(L3, f, L2), f, L1), f, L0);     // log2(1+M)
 
-    float x = ((float)e + q) * p; // ((E − 127)+log2⁡(1+M)) * p
-
-    if (x < -125.0f)
-            x = -125.0f;
-
+    float x = ((float)e + q) * p;                            // p * log2|d|
+    if (x < -125.0f) x = -125.0f;
     if (x >  126.0f) x =  126.0f;
 
-    float t = x + MAGIC;  // arrotonda x a n facendo 1.5<<23, prima per trovare i coefficienti sottraevamo, ora lo sommiamo scalandolo
-    f = x - (t - MAGIC); // f in [-0.5,0.5], troviamo il margine creato con la somma di 1.5<<23
+    float t = x + MAGIC;                                     // arrotonda x all'intero n piu' vicino
+    f = x - (t - MAGIC);                                     // f = x - n, in [-0.5, 0.5]
 
-    q = fmaf(fmaf(fmaf(E3, f, E2), f, E1), f, E0);     // 3 FMA ??
+    q = fmaf(fmaf(fmaf(E3, f, E2), f, E1), f, E0);           // 2^f
     uint32_t tb, qb;
     memcpy(&tb, &t, sizeof tb);
     memcpy(&qb, &q, sizeof qb);
     qb += tb << 23;                                          // somma n all'esponente
     memcpy(&q, &qb, sizeof q);
-
     return q;
 }
 
-static void minkowski_sequenziale(const float *A, const float *B, float *C, int N, int M, int D, float p, Metodo metodo) {
-    for (int i = 0; i < N; i++)
-        for (int j = 0; j < M; j++) {
-            float acc = 0.0f;
-            for (int k = 0; k < D; k++) {
-                switch(metodo) {
-                    case M_STD:
-                        acc += powf(fabsf(A[i * D + k] - B[j * D + k]), p);
-                        break;
-                    case M_LOG:
-                        acc += pow_cpu_log(A[i * D + k] - B[j * D + k], p);
-                        break;
-                    case M_TAB:
-                        acc += pow_cpu_tab(A[i * D + k] - B[j * D + k], p);
-                        break;
-                    case M_POLY:
-                        acc += pow_cpu_poly(A[i * D + k] - B[j * D + k], p);
-                        break;
-                }
-            }
 
-            C[i * M + j] = acc;
-        }
-}
+// ***************************************************************************
+// pow SIMD
+// ***************************************************************************
 
-
-// ---------------------------------------------------------------------------
-// SIMD
-// ---------------------------------------------------------------------------
-
-// SIMD con log2 e exp2
-static inline __m256 pow_SIMD(__m256 val, __m256 p){
+// log2 ed exp2 approssimati, senza powf e fabsf
+static inline __m256 pow_simd_log(__m256 val, __m256 p) {
+    __m256 zero = _mm256_cmp_ps(val, _mm256_setzero_ps(), _CMP_EQ_OQ);
     __m256i val_i = _mm256_castps_si256(val);
     __m256i mask = _mm256_set1_epi32(0x7FFFFFFF);
     __m256i bias = _mm256_set1_epi32(BIAS_32);
@@ -235,16 +182,17 @@ static inline __m256 pow_SIMD(__m256 val, __m256 p){
     val_i = _mm256_cvtps_epi32(val);
     val_i = _mm256_max_epi32(val_i, lp_min);
     val_i = _mm256_add_epi32(val_i, bias);
-    return _mm256_castsi256_ps(val_i);
+    return _mm256_andnot_ps(zero, _mm256_castsi256_ps(val_i));
 }
 
-// SIMD con tabelle di correzione
-static inline __m256 pow_SIMD_tab(__m256 val, __m256 p){
+// Con tabelle di correzione
+static inline __m256 pow_simd_tab(__m256 val, __m256 p) {
+    __m256 zero = _mm256_cmp_ps(val, _mm256_setzero_ps(), _CMP_EQ_OQ);
     __m256i val_i = _mm256_castps_si256(val);
     __m256i mask = _mm256_set1_epi32(0x7FFFFFFF);
     __m256i mriga = _mm256_set1_epi32(NT - 1);
-    __m256i idx;
     __m256i lp_min = _mm256_set1_epi32(LP_MIN);
+    __m256i idx;
 
     val_i = _mm256_and_si256(val_i, mask);
     idx = _mm256_and_si256(_mm256_srli_epi32(val_i, 23 - K), mriga);
@@ -255,18 +203,19 @@ static inline __m256 pow_SIMD_tab(__m256 val, __m256 p){
     val_i = _mm256_max_epi32(val_i, lp_min);
     idx = _mm256_and_si256(_mm256_srli_epi32(val_i, 23 - K), mriga);
     val_i = _mm256_add_epi32(val_i, _mm256_i32gather_epi32(h_exp, idx, 4));
-    return _mm256_castsi256_ps(val_i);
+    return _mm256_andnot_ps(zero, _mm256_castsi256_ps(val_i));
 }
 
-// SIMD con polinomio
-static inline __m256 pow_SIMD_poly(__m256 val, __m256 p) {
+// Con polinomi minimax
+static inline __m256 pow_simd_poly(__m256 val, __m256 p) {
+    __m256 zero = _mm256_cmp_ps(val, _mm256_setzero_ps(), _CMP_EQ_OQ);
     __m256 magic_reg = _mm256_set1_ps(MAGIC);
     __m256i val_i = _mm256_castps_si256(val);
     __m256 costante = _mm256_set1_ps(1.5f);
     __m256 limite_inferiore = _mm256_set1_ps(-125.0f);
     __m256 limite_superiore = _mm256_set1_ps(126.0f);
     __m256i mask = _mm256_set1_epi32(0x7FFFFFFF);
-    __m256i mask_mantissa =_mm256_set1_epi32( 0x007FFFFF);
+    __m256i mask_mantissa = _mm256_set1_epi32(0x007FFFFF);
     __m256i mask_esponente_127 = _mm256_set1_epi32(0x3F800000);
     __m256i bias = _mm256_set1_epi32(127);
     __m256 l0 = _mm256_set1_ps(L0);
@@ -280,85 +229,160 @@ static inline __m256 pow_SIMD_poly(__m256 val, __m256 p) {
 
     val_i = _mm256_and_si256(val_i, mask);
     __m256i e = _mm256_sub_epi32(_mm256_srli_epi32(val_i, 23), bias);
-    __m256i mb = _mm256_or_si256(_mm256_and_si256(val_i, mask_mantissa),  mask_esponente_127);
+    __m256i mb = _mm256_or_si256(_mm256_and_si256(val_i, mask_mantissa), mask_esponente_127);
     __m256 f = _mm256_sub_ps(_mm256_castsi256_ps(mb), costante);
-    __m256 q = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(l3, f, l2), f,  l1), f, l0);
+    __m256 q = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(l3, f, l2), f, l1), f, l0);
 
     __m256 x = _mm256_add_ps(_mm256_cvtepi32_ps(e), q);
     x = _mm256_mul_ps(x, p);
-
     x = _mm256_max_ps(x, limite_inferiore);
     x = _mm256_min_ps(x, limite_superiore);
 
     __m256 t = _mm256_add_ps(x, magic_reg);
-    f = _mm256_sub_ps(x, _mm256_sub_ps(t,magic_reg));
-    q = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(e3, f, e2), f,  e1), f, e0);
-    __m256i tb, qb;
-    tb = _mm256_castps_si256(t);
-    tb = _mm256_slli_epi32(tb, 23);
-    qb = _mm256_castps_si256(q);
-    qb = _mm256_add_epi32(qb, tb);
+    f = _mm256_sub_ps(x, _mm256_sub_ps(t, magic_reg));
+    q = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(e3, f, e2), f, e1), f, e0);
 
-    return _mm256_castsi256_ps(qb);
+    __m256i tb = _mm256_slli_epi32(_mm256_castps_si256(t), 23);
+    __m256i qb = _mm256_add_epi32(_mm256_castps_si256(q), tb);
+    return _mm256_andnot_ps(zero, _mm256_castsi256_ps(qb));
 }
 
-static inline void minkowski_simd(const float *A, const float *B, float *C, int N, int M, int D, float p, Metodo metodo) {
-    __m256 tempA;
-    __m256 tempB;
-    __m256 tempD;
-    __m256 accV;
-    __m256 p_reg =_mm256_set1_ps(p);
 
-    for (int i = 0; i < N; i++){
+// ***************************************************************************
+// Corpi delle diverse funzioni
+// ***************************************************************************
+
+#define INLINE static inline __attribute__((always_inline))
+
+// Argomenti comuni a tutti i kernel
+#define KERNEL_ARGS const float *A, const float *B, float *C, int N, int M, int D, float p
+
+typedef float  (*PowScalare)(float, float);
+typedef __m256 (*PowSIMD)(__m256, __m256);
+
+// Somma degli 8 float di un registro AVX
+INLINE float hsum_avx(__m256 v) {
+    __m128 sum = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));  // 8 -> 4
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));                                   // 4 -> 2
+    sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, _MM_SHUFFLE(1, 1, 1, 1)));         // 2 -> 1
+    return _mm_cvtss_f32(sum);
+}
+
+// Distanza tra due vettori di D elementi
+INLINE float distanza_simd(const float *a, const float *b, int D, float p, PowSIMD pow_v, PowScalare pow_s) {
+    __m256 p_reg = _mm256_set1_ps(p);
+    __m256 accV = _mm256_setzero_ps();
+    int k;
+
+    for (k = 0; k + AVX_LANES <= D; k += AVX_LANES) {
+        __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k));
+        accV = _mm256_add_ps(accV, pow_v(d, p_reg));
+    }
+
+    float acc = hsum_avx(accV);
+
+    for (; k < D; k++)
+        acc += pow_s(a[k] - b[k], p);
+    return acc;
+}
+
+
+// Funzione sequenziale
+INLINE void minkowski_seq(KERNEL_ARGS, PowScalare pow_s) {
+    for (int i = 0; i < N; i++)
         for (int j = 0; j < M; j++) {
-            accV = _mm256_setzero_ps();
-            for (int k = 0;k<D; k += SSE_DATA_LANE){
-                tempA =_mm256_loadu_ps(A + D * i  + k);
-                tempB = _mm256_loadu_ps(B + j * D + k);
-                tempD = _mm256_sub_ps(tempA, tempB);
-
-                switch(metodo) {
-                    case M_LOG:
-                        tempD = pow_SIMD(tempD, p_reg);
-                        break;
-                    case M_TAB:
-                        tempD = pow_SIMD_tab(tempD, p_reg);
-                        break;
-                    case M_POLY:
-                        tempD = pow_SIMD_poly(tempD, p_reg);
-                        break;
-                }
-
-                accV = _mm256_add_ps(accV, tempD);
-            }
-
-            // 1. Estrae i 128 bit alti (4 float) e li somma ai 128 bit bassi (4 float)
-            __m128 vlow  = _mm256_castps256_ps128(accV);
-            __m128 vhigh = _mm256_extractf128_ps(accV, 1); // 1 indica la metà superiore
-            vlow = _mm_add_ps(vlow, vhigh);             // Ora abbiamo 4 somme parziali
-
-            // 2. Riduce da 4 float a 2 float
-            // _mm_movehl_ps sposta i 2 float alti nei 2 bassi
-            __m128 shuf = _mm_movehl_ps(vlow, vlow);
-            __m128 sums = _mm_add_ps(vlow, shuf);       // Ora abbiamo 2 somme parziali
-
-            // 3. Riduce da 2 float a 1 float
-            // Sposta il secondo elemento nella prima posizione e somma
-            shuf = _mm_shuffle_ps(sums, sums, _MM_SHUFFLE(1, 1, 1, 1));
-            sums = _mm_add_ss(sums, shuf);              // Somma solo il primo elemento (scalare)
-
-            // 4. Estrae il float finale dal registro XMM
-            C[i * M + j] =  _mm_cvtss_f32(sums);
+            float acc = 0.0f;
+            for (int k = 0; k < D; k++)
+                acc += pow_s(A[i * D + k] - B[j * D + k], p);
+            C[i * M + j] = acc;
         }
+}
+
+// Funzione SIMD
+INLINE void minkowski_simd(KERNEL_ARGS, PowSIMD pow_v, PowScalare pow_s) {
+    for (int i = 0; i < N; i++)
+        for (int j = 0; j < M; j++)
+            C[i * M + j] = distanza_simd(A + i * D, B + j * D, D, p, pow_v, pow_s);
+}
+
+// Funzione SIMD con tiling
+INLINE void minkowski_simd_tiled(KERNEL_ARGS, int BJ, PowSIMD pow_v, PowScalare pow_s) {
+    for (int jb = 0; jb < M; jb += BJ) {
+        int jend = (jb + BJ < M) ? jb + BJ : M;
+        for (int i = 0; i < N; i++)
+            for (int j = jb; j < jend; j++)
+                C[i * M + j] = distanza_simd(A + i * D, B + j * D, D, p, pow_v, pow_s);
     }
 }
 
 
-// ---------------------------------------------------------------------------
-// Misura e accuratezza
-// ---------------------------------------------------------------------------
+// ***************************************************************************
+// Versioni e lancio
+// ***************************************************************************
 
-// Errore relativo massimo rispetto al riferimento e percentuale di query con lo stesso vicino
+typedef enum { M_STD, M_LOG_SUB, M_LOG, M_TAB, M_POLY } Metodo;
+typedef enum { E_SEQ, E_SIMD, E_SIMD_TILED } Esecuzione;
+
+typedef struct {
+    const char *nome;
+    Esecuzione esecuzione;
+    Metodo metodo;
+} Versione;
+
+static const Versione versioni[] = {
+    {"CPU standard",            E_SEQ,        M_STD},   // baseline: deve restare in posizione 0
+    {"CPU log subnormali",      E_SEQ,        M_LOG_SUB},
+    {"CPU log",                 E_SEQ,        M_LOG},
+    {"CPU tabelle",             E_SEQ,        M_TAB},
+    {"CPU polinomiale",         E_SEQ,        M_POLY},
+    {"SIMD log",                E_SIMD,       M_LOG},
+    {"SIMD tabella",            E_SIMD,       M_TAB},
+    {"SIMD polinomiale",        E_SIMD,       M_POLY},
+    {"SIMD log tiled",          E_SIMD_TILED, M_LOG},
+    {"SIMD tabella tiled",      E_SIMD_TILED, M_TAB},
+    {"SIMD polinomiale tiled",  E_SIMD_TILED, M_POLY},
+};
+#define NV (int)(sizeof(versioni) / sizeof(versioni[0]))
+
+static void lancia(Esecuzione e, Metodo m, KERNEL_ARGS, int BJ) {
+    switch (e) {
+        case E_SEQ:
+            switch (m) {
+                case M_STD:     minkowski_seq(A, B, C, N, M, D, p, pow_cpu_std);     break;
+                case M_LOG_SUB: minkowski_seq(A, B, C, N, M, D, p, pow_cpu_log_sub); break;
+                case M_LOG:     minkowski_seq(A, B, C, N, M, D, p, pow_cpu_log);     break;
+                case M_TAB:     minkowski_seq(A, B, C, N, M, D, p, pow_cpu_tab);     break;
+                case M_POLY:    minkowski_seq(A, B, C, N, M, D, p, pow_cpu_poly);    break;
+                default: printf("Combinazione non supportata\n"); exit(1);
+            }
+            break;
+
+        case E_SIMD:
+            switch (m) {
+                case M_LOG:     minkowski_simd(A, B, C, N, M, D, p, pow_simd_log, pow_cpu_log);     break;
+                case M_TAB:     minkowski_simd(A, B, C, N, M, D, p, pow_simd_tab, pow_cpu_tab);     break;
+                case M_POLY:    minkowski_simd(A, B, C, N, M, D, p, pow_simd_poly, pow_cpu_poly);   break;
+                default: printf("Combinazione non supportata\n"); exit(1);
+            }
+            break;
+
+        case E_SIMD_TILED:
+            switch (m) {
+                case M_LOG:     minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd_log, pow_cpu_log);   break;
+                case M_TAB:     minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd_tab, pow_cpu_tab);   break;
+                case M_POLY:    minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd_poly, pow_cpu_poly); break;
+                default: printf("Combinazione non supportata\n");         exit(1);
+            }
+            break;
+    }
+}
+
+
+// ***************************************************************************
+// Accuratezza, kNN, recall
+// ***************************************************************************
+
+// Errore relativo massimo rispetto al riferimento
 static void accuratezza(const float *C, const float *ref, int N, int M, double *emax) {
     double e = 0;
     for (size_t x = 0; x < (size_t)N * M; x++) {
@@ -369,7 +393,6 @@ static void accuratezza(const float *C, const float *ref, int N, int M, double *
     }
     *emax = e;
 }
-
 
 typedef struct {
     float dist;
@@ -382,7 +405,7 @@ static int cmp_neighbor(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-// Estrae gli indici dei k vicini più prossimi per ognuna delle N query
+// Estrae gli indici dei k vicini piu' prossimi per ognuna delle N query
 static void find_knn(const float *C, int N, int M, int k, int *knn_idx) {
     if (k > M) k = M;
     Neighbor *row = (Neighbor *)malloc((size_t)M * sizeof(Neighbor));
@@ -398,14 +421,13 @@ static void find_knn(const float *C, int N, int M, int k, int *knn_idx) {
             row[j].idx = j;
         }
         qsort(row, (size_t)M, sizeof(Neighbor), cmp_neighbor);
-        for (int r = 0; r < k; r++) {
+        for (int r = 0; r < k; r++)
             knn_idx[(size_t)i * k + r] = row[r].idx;
-        }
     }
     free(row);
 }
 
-// Calcola la Recall@k in percentuale (0.0 - 100.0) confrontando test_knn contro ref_knn
+// Recall@k in percentuale tra test_knn e ref_knn
 static double calcola_recall(const int *ref_knn, const int *test_knn, int N, int k_stride, int k_eval) {
     if (k_eval > k_stride) k_eval = k_stride;
     size_t hits = 0;
@@ -428,7 +450,9 @@ static double calcola_recall(const int *ref_knn, const int *test_knn, int N, int
 }
 
 
-
+// ***************************************************************************
+// main
+// ***************************************************************************
 int main(int argc, char **argv) {
 
     int N = (argc > 1) ? atoi(argv[1]) : 1024;
@@ -436,14 +460,19 @@ int main(int argc, char **argv) {
     int D = (argc > 3) ? atoi(argv[3]) : 256;
     float p = (argc > 4) ? (float)atof(argv[4]) : 0.5f;
     int reps = (argc > 5) ? atoi(argv[5]) : 5;
+    int BJ = (argc > 6) ? atoi(argv[6]) : BJ_DEFAULT;
     double termini = (double)N * M * D;
 
     if (N <= 0 || M <= 0 || D <= 0) {
         printf("N, M e D devono essere positivi.\n");
         return 1;
     }
-    if (D % SSE_DATA_LANE != 0) {
-        printf("D deve essere multiplo di %d.\n", SSE_DATA_LANE);
+    if (M <= K_MAX) {
+        printf("M deve essere maggiore di %d.\n", K_MAX);
+        return 1;
+    }
+    if (p <= 0.0f) {
+        printf("p deve essere positivo.\n");
         return 1;
     }
     if ((double)N * M > INT_MAX || (double)N * D > INT_MAX || (double)M * D > INT_MAX) {
@@ -451,9 +480,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (reps < 1 || reps > REPS_MAX) reps = 3;
+    if (BJ < 1) BJ = BJ_DEFAULT;
 
     init_tabelle();
-
 
     size_t nA = (size_t)N * D, nB = (size_t)M * D, nC = (size_t)N * M;
     float *A = (float *)malloc(nA * sizeof(float));
@@ -461,25 +490,28 @@ int main(int argc, char **argv) {
     float *C_cpu = (float *)malloc(nC * sizeof(float));
     float *C_variante = (float *)malloc(nC * sizeof(float));
 
-    if (!A || !B || !C_cpu || !C_variante) {
+    int *knn_cpu = (int *)malloc((size_t)N * K_MAX * sizeof(int));
+    int *knn_variante = (int *)malloc((size_t)N * K_MAX * sizeof(int));
+
+    if (!A || !B || !C_cpu || !C_variante || !knn_cpu || !knn_variante) {
         printf("Memoria host insufficiente.\n");
         return 1;
     }
 
-    int K_MAX = 10;
-    int *knn_cpu = (int *)malloc((size_t)N * K_MAX * sizeof(int));
-    int *knn_variante = (int *)malloc((size_t)N * K_MAX * sizeof(int));
+    // Evita eventuali page fault nella prima scrittura
+    memset(C_cpu, 0, nC * sizeof(float));
+    memset(C_variante, 0, nC * sizeof(float));
 
     double avg_t[NV] = {0}, avg_e[NV] = {0}, avg_r[NV] = {0};
     double t0, t1, t_base = 0, err, rec10;
 
     srand(5);
 
-    printf("%-18s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
-    printf("-------------------------------------------------------------------------------\n");
+    printf("%-22s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
+    printf("-----------------------------------------------------------------------------------\n");
 
     for (int i = 0; i < reps; i++) {
-        for (size_t x = 0; x < nA; x++) A[x] = (float)rand() / ((float)RAND_MAX + 1.0f);   // feature in [0, 1]
+        for (size_t x = 0; x < nA; x++) A[x] = (float)rand() / ((float)RAND_MAX + 1.0f);   // in [0, 1]
         for (size_t x = 0; x < nB; x++) B[x] = (float)rand() / ((float)RAND_MAX + 1.0f);
 
         for (int v = 0; v < NV; v++) {
@@ -488,31 +520,26 @@ int main(int argc, char **argv) {
             int *knn_out = baseline ? knn_cpu : knn_variante;
 
             t0 = cpuSecond();
-            if (versioni[v].simd)
-                minkowski_simd(A, B, C_out, N, M, D, p, versioni[v].metodo);
-            else
-                minkowski_sequenziale(A, B, C_out, N, M, D, p, versioni[v].metodo);
+            lancia(versioni[v].esecuzione, versioni[v].metodo, A, B, C_out, N, M, D, p, BJ);
             t1 = cpuSecond() - t0;
 
+            find_knn(C_out, N, M, K_MAX, knn_out);
             if (baseline) {
                 t_base = t1;
                 err = 0.0;
                 rec10 = 100.0;
-                find_knn(C_out, N, M, K_MAX, knn_out);
             } else {
                 accuratezza(C_out, C_cpu, N, M, &err);
-                find_knn(C_out, N, M, K_MAX, knn_out);
                 rec10 = calcola_recall(knn_cpu, knn_out, N, K_MAX, 10);
             }
 
             avg_t[v] += t1;
             avg_e[v] += err;
             avg_r[v] += rec10;
-            printf("%-18s %11.3f %8.2fx %12.3f %14.2e %10.3f\n",
-                   versioni[v].nome, t1, t_base / t1, termini / t1 / 1e9, err, rec10);
+            printf("%-22s %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, t1, t_base / t1, termini / t1 / 1e9, err, rec10);
         }
+        printf("-----------------------------------------------------------------------------------\n");
     }
-
 
     for (int v = 0; v < NV; v++) {
         avg_t[v] /= reps;
@@ -521,12 +548,11 @@ int main(int argc, char **argv) {
     }
 
     printf("\nMEDIA su %d ripetizioni\n", reps);
-    printf("%-18s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
-    printf("-------------------------------------------------------------------------------\n");
+    printf("%-22s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
+    printf("-----------------------------------------------------------------------------------\n");
 
     for (int v = 0; v < NV; v++)
-        printf("%-18s %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, avg_t[v], avg_t[0] / avg_t[v], termini / avg_t[v] / 1e9, avg_e[v], avg_r[v]);
-
+        printf("%-22s %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, avg_t[v], avg_t[0] / avg_t[v], termini / avg_t[v] / 1e9, avg_e[v], avg_r[v]);
 
     free(A); free(B); free(C_cpu); free(C_variante); free(knn_cpu); free(knn_variante);
     return 0;
