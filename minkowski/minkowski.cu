@@ -160,8 +160,8 @@ __global__ void trasposta(float* const in, float*  out, int righe, int colonne) 
 
 // versione CUDA naive
 __device__ __forceinline__ void minkowski_naive(float *A, float *B, float *C, int N, int M, int D, float p, Pow pow_func) {
-    unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
-    unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y; // indice su M (o N)
+    unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y;
 
     if (ix < N && iy < M) {
         unsigned int idx = ix * M + iy;
@@ -175,8 +175,8 @@ __device__ __forceinline__ void minkowski_naive(float *A, float *B, float *C, in
 
 // versione CUDA con trasposta
 __device__ __forceinline__ void minkowski_trasposta(float *A, float *Bt, float *C, int N, int M, int D, float p, Pow pow_func) {
-    unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x; // indice su N (o M)
-    unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y; // indice su M (o N)
+    unsigned int ix = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int iy = blockIdx.y * blockDim.y + threadIdx.y;
 
     if (ix < M && iy < N) {
         unsigned int idx = iy * M + ix;
@@ -194,9 +194,9 @@ __device__ __forceinline__ void minkowski_tiled(const float *A, const float *B, 
     __shared__ float Bs[TILE][TILE + 1];
 
     int tx = threadIdx.x, ty = threadIdx.y;
-    int row  = blockIdx.y * TILE + ty;     // riga di A (n) per il calcolo
-    int col  = blockIdx.x * TILE + tx;     // riga di B (m) per il calcolo
-    int brow = blockIdx.x * TILE + ty;     // riga di B caricata da questo thread
+    int row  = blockIdx.y * TILE + ty;
+    int col  = blockIdx.x * TILE + tx;
+    int brow = blockIdx.x * TILE + ty;
 
     float acc = 0.f;
     for (int k0 = 0; k0 < D; k0 += TILE) {
@@ -224,8 +224,8 @@ __device__ __forceinline__ void minkowski_misto(float *A, float *Bt, float *C, i
         for (; k + 1 < D; k += 2) {
             const float d0 = a[k]     - b[k * M];
             const float d1 = a[k + 1] - b[(k + 1) * M];
-            acc_sfu += __powf(fabsf(d0), p);     // termine k: SFU
-            acc_tr  += pow_func(d1, p);   // termine k + 1: metodo scelto
+            acc_sfu += __powf(fabsf(d0), p);    // termine k: SFU
+            acc_tr  += pow_func(d1, p);         // termine k + 1: metodo scelto
         }
         if (k < D)                               // ultimo termine se D e' dispari
             acc_sfu += __powf(fabsf(a[k] - b[k * M]), p);
@@ -245,7 +245,7 @@ typedef struct {
 } Versione;
 
 static const Versione versioni[] = {
-    {"CPU standard",                L_CPU,   M_STD},      // baseline: deve restare in posizione 0
+    {"CPU standard",                L_CPU,   M_STD},      // baseline
 
     {"CUDA naive",                  L_NAIVE, M_STD},
     {"CUDA trasposta",              L_TRASP, M_STD},
@@ -272,10 +272,10 @@ typedef struct { dim3 grid, block; } Lancio;
 
 // Dimensioni per gruppi di kernel
 typedef struct {
-    Lancio naive;       // kernel naive: dimensioni scelte da riga di comando
-    Lancio trasposta;   // kernel trasposta: blocchi 32x32
-    Lancio su_bt;       // kernel che usano Bt (trasposta e misto): blocchi 32x8
-    Lancio tiled;       // kernel con tiling: blocchi 32x32
+    Lancio naive;
+    Lancio trasposta;
+    Lancio su_bt;
+    Lancio tiled;
 } Geometria;
 
 // Naive

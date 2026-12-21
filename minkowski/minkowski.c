@@ -330,7 +330,7 @@ typedef struct {
 } Versione;
 
 static const Versione versioni[] = {
-    {"CPU standard",            E_SEQ,        M_STD},   // baseline: deve restare in posizione 0
+    {"CPU standard",            E_SEQ,        M_STD},   // baseline
     {"CPU log subnormali",      E_SEQ,        M_LOG_SUB},
     {"CPU log",                 E_SEQ,        M_LOG},
     {"CPU tabelle",             E_SEQ,        M_TAB},
@@ -371,7 +371,7 @@ static void lancia(Esecuzione e, Metodo m, KERNEL_ARGS, int BJ) {
                 case M_LOG:     minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd_log, pow_cpu_log);   break;
                 case M_TAB:     minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd_tab, pow_cpu_tab);   break;
                 case M_POLY:    minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd_poly, pow_cpu_poly); break;
-                default: printf("Combinazione non supportata\n");         exit(1);
+                default: printf("Combinazione non supportata\n"); exit(1);
             }
             break;
     }
