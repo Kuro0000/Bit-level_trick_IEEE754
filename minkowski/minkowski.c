@@ -14,6 +14,7 @@
 #include <math.h>
 #include <immintrin.h>
 #include <time.h>
+#include <sleef.h>
 
 
 // ***************************************************************************
@@ -108,10 +109,9 @@ static inline float pow_cpu_log(float d, float p) {
     b &= 0x7FFFFFFF;
     if (b == 0) return 0.0f;
     int32_t L = b - BIAS_32;
-    int32_t Lp = (int32_t)((float)L * p);
-    if (Lp < LP_MIN) Lp = LP_MIN;
+    int32_t r = (int32_t)fmaf((float)L, p, (float)BIAS_32);     // r = L * p + BIAS_32
+    if (r < 0) r = 0;                                           // underflow
 
-    int32_t r = Lp + BIAS_32;
     float y;
     memcpy(&y, &r, sizeof y);
     return y;
@@ -125,9 +125,10 @@ static inline float pow_cpu_tab(float d, float p) {
     if (b == 0) return 0.0f;
     int32_t L = b + h_log[RIGA(b)];
     int32_t Lp = (int32_t)((float)L * p);
-    if (Lp < LP_MIN) Lp = LP_MIN;
 
     int32_t r = Lp + h_exp[RIGA(Lp)];
+    if (r < 0) r = 0;                       // underflow
+
     float y;
     memcpy(&y, &r, sizeof y);
     return y;
@@ -140,7 +141,7 @@ static inline float pow_cpu_poly(float d, float p) {
     b &= 0x7FFFFFFFu;
     if (b == 0) return 0.0f;
     int32_t  e  = (int32_t)(b >> 23) - 127;                  // parte intera
-    uint32_t mb = (b & 0x007FFFFFu) | 0x3F800000u;           // 1+M in [1,2)
+    uint32_t mb = (b & 0x007FFFFFu) | 0x3F800000u;           // 1+M in [1,2), fissa prima l'esponente a 0 e poi a 127
     float m;
     memcpy(&m, &mb, sizeof m);
     float f = m - 1.5f;                                      // f in [-0.5, 0.5]
@@ -157,7 +158,7 @@ static inline float pow_cpu_poly(float d, float p) {
     uint32_t tb, qb;
     memcpy(&tb, &t, sizeof tb);
     memcpy(&qb, &q, sizeof qb);
-    qb += tb << 23;                                          // somma n all'esponente
+    qb += tb << 23;                                          // somma n all'esponente per fare 2^f*2^n
     memcpy(&q, &qb, sizeof q);
     return q;
 }
@@ -167,43 +168,39 @@ static inline float pow_cpu_poly(float d, float p) {
 // pow SIMD
 // ***************************************************************************
 
+static inline __m256 pow_simd(__m256 val, __m256 p) {
+    __m256 absd = _mm256_andnot_ps(_mm256_set1_ps(-0.f), val);   // |d|
+    return Sleef_powf8_u10avx2(absd, p);
+}
+
 // log2 ed exp2 approssimati, senza powf e fabsf
 static inline __m256 pow_simd_log(__m256 val, __m256 p) {
     __m256 zero = _mm256_cmp_ps(val, _mm256_setzero_ps(), _CMP_EQ_OQ);
-    __m256i val_i = _mm256_castps_si256(val);
     __m256i mask = _mm256_set1_epi32(0x7FFFFFFF);
     __m256i bias = _mm256_set1_epi32(BIAS_32);
-    __m256i lp_min = _mm256_set1_epi32(LP_MIN);
+    __m256 bias_f = _mm256_set1_ps((float)BIAS_32);
 
-    val_i = _mm256_and_si256(val_i, mask);
-    val_i = _mm256_sub_epi32(val_i, bias);
-    val = _mm256_cvtepi32_ps(val_i);
-    val = _mm256_mul_ps(val, p);
-    val_i = _mm256_cvtps_epi32(val);
-    val_i = _mm256_max_epi32(val_i, lp_min);
-    val_i = _mm256_add_epi32(val_i, bias);
-    return _mm256_andnot_ps(zero, _mm256_castsi256_ps(val_i));
+    __m256i val_i = _mm256_and_si256(_mm256_castps_si256(val), mask);
+    __m256 L = _mm256_cvtepi32_ps(_mm256_sub_epi32(val_i, bias));
+    __m256i r = _mm256_cvttps_epi32(_mm256_fmadd_ps(L, p, bias_f));
+    r = _mm256_max_epi32(r, _mm256_setzero_si256());        // underflow
+    return _mm256_andnot_ps(zero, _mm256_castsi256_ps(r));
 }
 
 // Con tabelle di correzione
 static inline __m256 pow_simd_tab(__m256 val, __m256 p) {
     __m256 zero = _mm256_cmp_ps(val, _mm256_setzero_ps(), _CMP_EQ_OQ);
-    __m256i val_i = _mm256_castps_si256(val);
     __m256i mask = _mm256_set1_epi32(0x7FFFFFFF);
     __m256i mriga = _mm256_set1_epi32(NT - 1);
-    __m256i lp_min = _mm256_set1_epi32(LP_MIN);
-    __m256i idx;
 
-    val_i = _mm256_and_si256(val_i, mask);
-    idx = _mm256_and_si256(_mm256_srli_epi32(val_i, 23 - K), mriga);
-    val_i = _mm256_add_epi32(val_i, _mm256_i32gather_epi32(h_log, idx, 4));
-    val = _mm256_cvtepi32_ps(val_i);
-    val = _mm256_mul_ps(val, p);
-    val_i = _mm256_cvtps_epi32(val);
-    val_i = _mm256_max_epi32(val_i, lp_min);
-    idx = _mm256_and_si256(_mm256_srli_epi32(val_i, 23 - K), mriga);
-    val_i = _mm256_add_epi32(val_i, _mm256_i32gather_epi32(h_exp, idx, 4));
-    return _mm256_andnot_ps(zero, _mm256_castsi256_ps(val_i));
+    __m256i val_i = _mm256_and_si256(_mm256_castps_si256(val), mask);
+    __m256i idx = _mm256_and_si256(_mm256_srli_epi32(val_i, 23 - K), mriga);
+    __m256i L = _mm256_add_epi32(val_i, _mm256_i32gather_epi32(h_log, idx, 4));
+    __m256i Lp = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(L), p));
+    idx = _mm256_and_si256(_mm256_srli_epi32(Lp, 23 - K), mriga);
+    __m256i r = _mm256_add_epi32(Lp, _mm256_i32gather_epi32(h_exp, idx, 4));
+    r = _mm256_max_epi32(r, _mm256_setzero_si256());        // underflow
+    return _mm256_andnot_ps(zero, _mm256_castsi256_ps(r));
 }
 
 // Con polinomi minimax
@@ -235,8 +232,7 @@ static inline __m256 pow_simd_poly(__m256 val, __m256 p) {
 
     __m256 x = _mm256_add_ps(_mm256_cvtepi32_ps(e), q);
     x = _mm256_mul_ps(x, p);
-    x = _mm256_max_ps(x, limite_inferiore);
-    x = _mm256_min_ps(x, limite_superiore);
+    x = _mm256_min_ps(_mm256_max_ps(x, limite_inferiore), limite_superiore);
 
     __m256 t = _mm256_add_ps(x, magic_reg);
     f = _mm256_sub_ps(x, _mm256_sub_ps(t, magic_reg));
@@ -335,9 +331,11 @@ static const Versione versioni[] = {
     {"CPU log",                 E_SEQ,        M_LOG},
     {"CPU tabelle",             E_SEQ,        M_TAB},
     {"CPU polinomiale",         E_SEQ,        M_POLY},
+    {"SIMD sleef",              E_SIMD,       M_STD},
     {"SIMD log",                E_SIMD,       M_LOG},
     {"SIMD tabella",            E_SIMD,       M_TAB},
     {"SIMD polinomiale",        E_SIMD,       M_POLY},
+    {"SIMD sleef tiled",        E_SIMD_TILED, M_STD},
     {"SIMD log tiled",          E_SIMD_TILED, M_LOG},
     {"SIMD tabella tiled",      E_SIMD_TILED, M_TAB},
     {"SIMD polinomiale tiled",  E_SIMD_TILED, M_POLY},
@@ -359,6 +357,7 @@ static void lancia(Esecuzione e, Metodo m, KERNEL_ARGS, int BJ) {
 
         case E_SIMD:
             switch (m) {
+                case M_STD:     minkowski_simd(A, B, C, N, M, D, p, pow_simd, pow_cpu_std);     break;
                 case M_LOG:     minkowski_simd(A, B, C, N, M, D, p, pow_simd_log, pow_cpu_log);     break;
                 case M_TAB:     minkowski_simd(A, B, C, N, M, D, p, pow_simd_tab, pow_cpu_tab);     break;
                 case M_POLY:    minkowski_simd(A, B, C, N, M, D, p, pow_simd_poly, pow_cpu_poly);   break;
@@ -368,6 +367,7 @@ static void lancia(Esecuzione e, Metodo m, KERNEL_ARGS, int BJ) {
 
         case E_SIMD_TILED:
             switch (m) {
+                case M_STD:     minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd, pow_cpu_std);   break;
                 case M_LOG:     minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd_log, pow_cpu_log);   break;
                 case M_TAB:     minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd_tab, pow_cpu_tab);   break;
                 case M_POLY:    minkowski_simd_tiled(A, B, C, N, M, D, p, BJ, pow_simd_poly, pow_cpu_poly); break;

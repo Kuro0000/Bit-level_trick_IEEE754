@@ -20,6 +20,7 @@
 // Costanti
 // ***************************************************************************
 #define BIAS_32 ((int32_t)127 << 23)
+#define LP_MIN (-126 * (1 << 23))   // p * log2|d| limitato a -126: sotto, |d|^p e' ~0
 
 #define REPS_MAX 32
 #define K_MAX 10
@@ -80,38 +81,24 @@ static void minkowski_cpu(const float *A, const float *B, float *C, int N, int M
 // Funzioni pow (device)
 // ***************************************************************************
 
-// Standard, con powf e fabsf
+// Standard, con __powf e fabsf
 __device__ __forceinline__ float pow_std(float d, float p) {
-    return powf(fabsf(d), p);
+    return __powf(fabsf(d), p);
 }
 
 // log2 ed exp2 approssimati
 __device__ __forceinline__ float pow_log(float d, float p) {
     int b = __float_as_int(fabsf(d));
+    if (b == 0) return 0.0f;
     int L = b - BIAS_32;
     int r = __float2int_rz(fmaf((float)L, p, (float)BIAS_32));
     return __int_as_float(max(r, 0));
 }
 
 // log2 ed exp2 approssimati in virgola fissa
-// L * p si calcola con un prodotto intero: __mulhi(L, P) restituisce i 32 bit alti di L * P.
-// P e' p in virgola fissa, P = p * 2^q, con q scelto in base a p cosi' che P entri sempre in int32:
-//   p in [2^e, 2^(e+1))  ->  q = min(30 - e, 32)   (2^30 <= P < 2^31 per p >= 0.25)
-//   __mulhi(L, P) = L * p / 2^sh, con sh = 32 - q >= 0   ->   L * p = __mulhi(L, P) << sh
-// Per p < 2 (e <= 0) e' la stessa scala di prima (q = 30). Per p >= 2 q scende e lo shift cresce.
-// Il valore prima dello shift viene limitato a -BIAS >> sh: sotto, |d|^p e' ~0 e senza il limite
-// lo shift andrebbe in overflow. Richiede solo p > 0.
 __device__ __forceinline__ float pow_log_fx(float d, float p) {
-    /*int b = __float_as_int(fabsf(d));
-    int L = b - BIAS_32;
-    int e  = (__float_as_int(p) >> 23) - 127;                          // esponente di p
-    int q  = min(30 - e, 32);
-    int sh = 32 - q;
-    int P  = __float2int_rn(p * __int_as_float((127 + q) << 23));      // p * 2^q
-    int m  = max(__mulhi(L, P), -(BIAS_32 >> sh));
-    int r  = (m << sh) + BIAS_32;
-    return __int_as_float(max(r, 0));*/
     int b = __float_as_int(fabsf(d));
+    if (b == 0) return 0.0f;
     int L = b - BIAS_32;
     int r = (__mulhi(L, __float2int_rn(p * 1073741824.0f)) << 2) + BIAS_32;
     return __int_as_float(max(r, 0));
@@ -120,21 +107,22 @@ __device__ __forceinline__ float pow_log_fx(float d, float p) {
 // pow con polinomi minimax
 __device__ __forceinline__ float pow_poly(float d, float p) {
     unsigned b = __float_as_uint(fabsf(d));
-    int      e  = (int)(b >> 23) - 127;                      // parte intera
-    unsigned mb = (b & 0x007fffffu) | 0x3f800000u;           // 1+m in [1,2)
-    //0x3f800000u fissa l'esponente a 127, al calcolo del bias 127-127=0
+    if (b == 0) return 0.0f;
+    int      e  = (int)(b >> 23) - 127;                             // parte intera
+    unsigned mb = (b & 0x007fffffu) | 0x3f800000u;                  // 1+M in [1,2), fissa prima l'esponente a 0 e poi a 127
+
     float m = __uint_as_float(mb);
-    float f = m - 1.5f; //valore tra -0.5 e 0-5 per i coefficienti
-    float q = fmaf(fmaf(fmaf(L3, f, L2), f, L1), f, L0);     // 3 fma ??
+    float f = m - 1.5f;                                             // f in [-0.5, 0.5]
+    float q = fmaf(fmaf(fmaf(L3, f, L2), f, L1), f, L0);            // log2(1+M)
 
-    float x = ((float)e + q) * p; // ((e − 127)+log2⁡(1+m)) * p
-    x = fmaxf(x, -125.0f);
+    float x = ((float)e + q) * p;                                   // p * log2|d|
+    x = fminf(fmaxf(x, -125.0f), 126.0f);
 
-    float t = x + MAGIC;  // arrotonda x a n facendo 1.5<<23, prima per trovare i coefficienti sottraevamo, ora lo sommiamo scalandolo
-    f = x - (t - MAGIC); // f in [-0.5,0.5], troviamo il margine creato con la somma di 1.5<<23
+    float t = x + MAGIC;                                            // arrotonda x all'intero n piu' vicino
+    f = x - (t - MAGIC);                                            // f = x - n, in [-0.5, 0.5]
 
-    q = fmaf(fmaf(fmaf(E3, f, E2), f, E1), f, E0);     // 3 FMA ??
-    unsigned qb = __float_as_uint(q) + (__float_as_uint(t) << 23);   // somma n all'esponente
+    q = fmaf(fmaf(fmaf(E3, f, E2), f, E1), f, E0);                  // 2^f
+    unsigned qb = __float_as_uint(q) + (__float_as_uint(t) << 23);  // somma n all'esponente per fare 2^f*2^n
 
     return __uint_as_float(qb);
 }
@@ -212,27 +200,32 @@ __device__ __forceinline__ void minkowski_tiled(const float *A, const float *B, 
 }
 
 // versione CUDA mista: un termine con la SFU (__powf), il successivo con il metodo scelto
-__device__ __forceinline__ void minkowski_misto(float *A, float *Bt, float *C, int N, int M, int D, float p, Pow pow_func) {
-    int ix = blockIdx.x * blockDim.x + threadIdx.x;
-    int iy = blockIdx.y * blockDim.y + threadIdx.y;
+__device__ __forceinline__ void minkowski_misto(const float *A, const float *B, float *C, int N, int M, int D, float p, Pow pow_func) {
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE + 1];
 
-    if (ix < M && iy < N) {
-        const float *a = A + iy * D;
-        const float *b = Bt + ix;
-        float acc_sfu = 0.0f, acc_tr = 0.0f;
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int row  = blockIdx.y * TILE + ty;
+    int col  = blockIdx.x * TILE + tx;
+    int brow = blockIdx.x * TILE + ty;
+
+    float acc_sfu = 0.f, acc_tr = 0.f;
+    for (int k0 = 0; k0 < D; k0 += TILE) {
+        As[ty][tx] = A[row * D + k0 + tx];
+        Bs[ty][tx] = B[brow * D + k0 + tx];
+        __syncthreads();
+
         int k = 0;
-        for (; k + 1 < D; k += 2) {
-            const float d0 = a[k]     - b[k * M];
-            const float d1 = a[k + 1] - b[(k + 1) * M];
-            acc_sfu += __powf(fabsf(d0), p);    // termine k: SFU
-            acc_tr  += pow_func(d1, p);         // termine k + 1: metodo scelto
+        for (; k + 1 < TILE; k += 2) {
+            acc_sfu += __powf(fabsf(As[ty][k] - Bs[tx][k]), p);
+            acc_tr  += pow_func(As[ty][k + 1] - Bs[tx][k + 1], p);
         }
-        if (k < D)                               // ultimo termine se D e' dispari
-            acc_sfu += __powf(fabsf(a[k] - b[k * M]), p);
-        C[iy * M + ix] = acc_sfu + acc_tr;
+        if (k < TILE)                         // ultimo termine se D è dispari
+            acc_sfu += __powf(fabsf(As[ty][k] - Bs[tx][k]), p);
+        __syncthreads();
     }
+    C[row * M + col] = acc_sfu + acc_tr;
 }
-
 
 // ***************************************************************************
 // Versioni e lancio
@@ -297,10 +290,9 @@ __global__ void tiled_fx  (const float *A, const float *B, float *C, int N, int 
 __global__ void tiled_poly(const float *A, const float *B, float *C, int N, int M, int D, float p) { minkowski_tiled(A, B, C, N, M, D, p, pow_poly); }
 
 // Misto
-__global__ void misto_log (float *A, float *Bt, float *C, int N, int M, int D, float p) { minkowski_misto(A, Bt, C, N, M, D, p, pow_log); }
-__global__ void misto_fx  (float *A, float *Bt, float *C, int N, int M, int D, float p) { minkowski_misto(A, Bt, C, N, M, D, p, pow_log_fx); }
-__global__ void misto_poly(float *A, float *Bt, float *C, int N, int M, int D, float p) { minkowski_misto(A, Bt, C, N, M, D, p, pow_poly); }
-
+__global__ void misto_log (const float *A, const float *B, float *C, int N, int M, int D, float p) { minkowski_misto(A, B, C, N, M, D, p, pow_log); }
+__global__ void misto_fx  (const float *A, const float *B, float *C, int N, int M, int D, float p) { minkowski_misto(A, B, C, N, M, D, p, pow_log_fx); }
+__global__ void misto_poly(const float *A, const float *B, float *C, int N, int M, int D, float p) { minkowski_misto(A, B, C, N, M, D, p, pow_poly); }
 
 // Lancia il kernel del layout richiesto, istanziato per il metodo MET
 // Lancia la versione richiesta (sincronizza e controlla errori)
@@ -337,11 +329,10 @@ static void lancia(Layout l, Metodo m, float *A, float *B, float *Bt, float *C, 
             break;
 
         case L_MISTO:
-            trasposta<<<g->trasposta.grid, g->trasposta.block>>>(B, Bt, M, D);
             switch (m) {
-                case M_TRUCCO:  misto_log <<<g->su_bt.grid, g->su_bt.block>>>(A, Bt, C, N, M, D, p); break;
-                case M_FX:      misto_fx  <<<g->su_bt.grid, g->su_bt.block>>>(A, Bt, C, N, M, D, p); break;
-                case M_POLY:    misto_poly<<<g->su_bt.grid, g->su_bt.block>>>(A, Bt, C, N, M, D, p); break;
+                case M_TRUCCO:  misto_log <<<g->tiled.grid, g->tiled.block>>>(A, B, C, N, M, D, p); break;
+                case M_FX:      misto_fx  <<<g->tiled.grid, g->tiled.block>>>(A, B, C, N, M, D, p); break;
+                case M_POLY:    misto_poly<<<g->tiled.grid, g->tiled.block>>>(A, B, C, N, M, D, p); break;
                 default: printf("Combinazione non supportata\n"); exit(1);
             }
             break;
