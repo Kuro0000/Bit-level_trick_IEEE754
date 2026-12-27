@@ -2,7 +2,7 @@
 //
 // C[i][j] = somma_k |A[i][k] - B[j][k]|^p        A: N x D, B: M x D     (p > 0)
 //
-// nvcc -arch=sm_75 minkowski.cu -o minkowski_cuda
+// nvcc -arch=sm_75 -O3 minkowski.cu -o minkowski_cuda
 // ./minkowski_cuda [N] [M] [D] [p] [reps] [block_x] [block_y]     default: 1024 1024 256 0.5 5 16 16
 
 
@@ -95,7 +95,7 @@ __device__ __forceinline__ float pow_log(float d, float p) {
     return __int_as_float(max(r, 0));
 }
 
-// log2 ed exp2 approssimati in virgola fissa
+// log2 ed exp2 approssimati in virgola fissa, richiede p <= 2
 __device__ __forceinline__ float pow_log_fx(float d, float p) {
     int b = __float_as_int(fabsf(d));
     if (b == 0) return 0.0f;
@@ -220,8 +220,6 @@ __device__ __forceinline__ void minkowski_misto(const float *A, const float *B, 
             acc_sfu += __powf(fabsf(As[ty][k] - Bs[tx][k]), p);
             acc_tr  += pow_func(As[ty][k + 1] - Bs[tx][k + 1], p);
         }
-        if (k < TILE)                         // ultimo termine se D è dispari
-            acc_sfu += __powf(fabsf(As[ty][k] - Bs[tx][k]), p);
         __syncthreads();
     }
     C[row * M + col] = acc_sfu + acc_tr;
@@ -458,6 +456,10 @@ int main(int argc, char **argv) {
     }
     if (reps < 1 || reps > REPS_MAX) reps = 3;
 
+    if (p > 2) {
+        printf("Con p > 2 il risultato del metodo fx e' errato.\n");
+    }
+
     // Dispositivo CUDA
     int dev = 0;
     cudaDeviceProp deviceProp;
@@ -515,7 +517,7 @@ int main(int argc, char **argv) {
         CHECK(cudaMemcpy(C_variante, d_C, nC * sizeof(float), cudaMemcpyDeviceToHost));
     }
 
-    printf("%-28s %11s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "kernel [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
+    printf("%-28s %11s %11s %9s %12s %14s %10s\n", "versione", "tempo [ms]", "kernel [ms]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
     printf("-----------------------------------------------------------------------------------------------------\n");
 
     for (int i = 0; i < reps; i++) {
@@ -557,7 +559,7 @@ int main(int argc, char **argv) {
             avg_k[v] += tk;
             avg_e[v] += err;
             avg_r[v] += rec10;
-            printf("%-28s %11.3f %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, t1, tk, t_base / t1, termini / t1 / 1e9, err, rec10);
+            printf("%-28s %11.3f %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, t1 * 1e3, tk * 1e3, t_base / t1, termini / t1 / 1e9, err, rec10);
         }
         printf("--------------------------------------------------------------------------------------------------\n");
     }
@@ -570,12 +572,11 @@ int main(int argc, char **argv) {
     }
 
     printf("\nMEDIA su %d ripetizioni\n", reps);
-    printf("%-28s %11s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "kernel [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
+    printf("%-28s %11s %11s %9s %12s %14s %10s\n", "versione", "tempo [ms]", "kernel [ms]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
     printf("-----------------------------------------------------------------------------------------------------\n");
 
     for (int v = 0; v < NV; v++)
-        printf("%-28s %11.3f %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, avg_t[v], avg_k[v], avg_t[0] / avg_t[v], termini / avg_t[v] / 1e9, avg_e[v], avg_r[v]);
-
+        printf("%-28s %11.3f %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, avg_t[v] * 1e3, avg_k[v] * 1e3, avg_t[0] / avg_t[v], termini / avg_t[v] / 1e9, avg_e[v], avg_r[v]);
     CHECK(cudaFree(d_A)); CHECK(cudaFree(d_B)); CHECK(cudaFree(d_Bt)); CHECK(cudaFree(d_C));
     free(A); free(B); free(C_cpu); free(C_variante); free(knn_cpu); free(knn_variante);
     CHECK(cudaDeviceReset());

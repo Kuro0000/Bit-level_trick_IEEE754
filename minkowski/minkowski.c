@@ -2,7 +2,7 @@
 //
 // C[i][j] = somma_k |A[i][k] - B[j][k]|^p        A: N x D, B: M x D     (p > 0)
 //
-// gcc -O3 -mavx2 -mfma minkowski.c -o minkowski -lm
+// gcc -O3 -mavx2 -mfma minkowski.c -o minkowski -lm -lsleef
 // ./minkowski [N] [M] [D] [p] [reps] [BJ]     default: 1024 1024 256 0.5 5 16
 
 
@@ -507,7 +507,7 @@ int main(int argc, char **argv) {
 
     srand(5);
 
-    printf("%-22s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
+    printf("%-22s %11s %9s %12s %14s %10s\n", "versione", "tempo [ms]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
     printf("-----------------------------------------------------------------------------------\n");
 
     for (int i = 0; i < reps; i++) {
@@ -536,7 +536,7 @@ int main(int argc, char **argv) {
             avg_t[v] += t1;
             avg_e[v] += err;
             avg_r[v] += rec10;
-            printf("%-22s %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, t1, t_base / t1, termini / t1 / 1e9, err, rec10);
+            printf("%-22s %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, t1 * 1e3, t_base / t1, termini / t1 / 1e9, err, rec10);
         }
         printf("-----------------------------------------------------------------------------------\n");
     }
@@ -548,11 +548,11 @@ int main(int argc, char **argv) {
     }
 
     printf("\nMEDIA su %d ripetizioni\n", reps);
-    printf("%-22s %11s %9s %12s %14s %10s\n", "versione", "tempo [s]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
+    printf("%-22s %11s %9s %12s %14s %10s\n", "versione", "tempo [ms]", "speedup", "Gtermini/s", "err. rel. max", "recall 10");
     printf("-----------------------------------------------------------------------------------\n");
 
     for (int v = 0; v < NV; v++)
-        printf("%-22s %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, avg_t[v], avg_t[0] / avg_t[v], termini / avg_t[v] / 1e9, avg_e[v], avg_r[v]);
+        printf("%-22s %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, avg_t[v] * 1e3, avg_t[0] / avg_t[v], termini / avg_t[v] / 1e9, avg_e[v], avg_r[v]);
 
     free(A); free(B); free(C_cpu); free(C_variante); free(knn_cpu); free(knn_variante);
     return 0;
