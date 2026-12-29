@@ -89,19 +89,17 @@ __device__ __forceinline__ float pow_std(float d, float p) {
 // log2 ed exp2 approssimati
 __device__ __forceinline__ float pow_log(float d, float p) {
     int b = __float_as_int(fabsf(d));
-    if (b == 0) return 0.0f;
     int L = b - BIAS_32;
     int r = __float2int_rn(fmaf((float)L, p, (float)BIAS_32));
-    return __int_as_float(max(r, 0));
+    return b == 0 ? 0.0f : __int_as_float(max(r, 0));
 }
 
 // log2 ed exp2 approssimati in virgola fissa, richiede p <= 2
 __device__ __forceinline__ float pow_log_fx(float d, float p) {
     int b = __float_as_int(fabsf(d));
-    if (b == 0) return 0.0f;
     int L = b - BIAS_32;
     int r = (__mulhi(L, __float2int_rn(p * 1073741824.0f)) << 2) + BIAS_32;
-    return __int_as_float(max(r, 0));
+    return b == 0 ? 0.0f : __int_as_float(max(r, 0));
 }
 
 // pow con polinomi minimax
@@ -155,7 +153,6 @@ __device__ __forceinline__ void minkowski_naive(float *A, float *B, float *C, in
         unsigned int idx = ix * M + iy;
         float acc = 0;
 
-        #pragma unroll 4
         for(int k=0; k<D; k++) {
             acc += pow_func(A[ix * D + k] - B[iy * D + k], p);      // pow_func(A[ix][k] - B[iy][k], p)
         }
@@ -172,7 +169,6 @@ __device__ __forceinline__ void minkowski_trasposta(float *A, float *Bt, float *
         unsigned int idx = iy * M + ix;
         float acc = 0;
 
-        #pragma unroll 4
         for(int k=0; k<D; k++) {
             acc += pow_func(A[iy * D + k] - Bt[k * M + ix], p);     // pow_func(A[iy][k] - Bt[k][ix], p)
         }
@@ -196,7 +192,6 @@ __device__ __forceinline__ void minkowski_tiled(const float *A, const float *B, 
         Bs[ty][tx] = B[brow * D + k0 + tx];         // = B[brow][k0+tx]
         __syncthreads();
 
-        #pragma unroll 4
         for (int k = 0; k < TILE; k++)
             acc += pow_func(As[ty][k] - Bs[tx][k], p);
         __syncthreads();
@@ -220,7 +215,6 @@ __device__ __forceinline__ void minkowski_misto(const float *A, const float *B, 
         Bs[ty][tx] = B[brow * D + k0 + tx];
         __syncthreads();
 
-        #pragma unroll 2
         for (int k = 0; k + 1 < TILE; k += 2) {
             acc_sfu += __powf(fabsf(As[ty][k] - Bs[tx][k]), p);
             acc_tr  += pow_func(As[ty][k + 1] - Bs[tx][k + 1], p);
@@ -565,7 +559,7 @@ int main(int argc, char **argv) {
             avg_r[v] += rec10;
             printf("%-28s %11.3f %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, t1 * 1e3, tk * 1e3, t_base / t1, termini / t1 / 1e9, err, rec10);
         }
-        printf("--------------------------------------------------------------------------------------------------\n");
+        printf("-----------------------------------------------------------------------------------------------------\n");
     }
 
     for (int v = 0; v < NV; v++) {
