@@ -271,15 +271,11 @@ INLINE float distanza_simd(const float *a, const float *b, int D, float p, PowSI
     int k;
 
     for (k = 0; k + AVX_LANES <= D; k += AVX_LANES) {
-        __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k));
+        __m256 d = _mm256_sub_ps(_mm256_load_ps(a + k), _mm256_load_ps(b + k));
         accV = _mm256_add_ps(accV, pow_v(d, p_reg));
     }
 
-    float acc = hsum_avx(accV);
-
-    for (; k < D; k++)
-        acc += pow_s(a[k] - b[k], p);
-    return acc;
+    return hsum_avx(accV);
 }
 
 
@@ -471,6 +467,10 @@ int main(int argc, char **argv) {
         printf("M deve essere maggiore di %d.\n", K_MAX);
         return 1;
     }
+    if (D%8 != 0) {
+        printf("D deve essere multiplo di 8.\n");
+        return 1;
+    }
     if (p <= 0.0f) {
         printf("p deve essere positivo.\n");
         return 1;
@@ -485,8 +485,8 @@ int main(int argc, char **argv) {
     init_tabelle();
 
     size_t nA = (size_t)N * D, nB = (size_t)M * D, nC = (size_t)N * M;
-    float *A = (float *)malloc(nA * sizeof(float));
-    float *B = (float *)malloc(nB * sizeof(float));
+    float *A = (float *)_mm_malloc(nA * sizeof(float), 32);
+    float *B = (float *)_mm_malloc(nB * sizeof(float), 32);
     float *C_cpu = (float *)malloc(nC * sizeof(float));
     float *C_variante = (float *)malloc(nC * sizeof(float));
 
@@ -554,6 +554,6 @@ int main(int argc, char **argv) {
     for (int v = 0; v < NV; v++)
         printf("%-22s %11.3f %8.2fx %12.3f %14.2e %10.3f\n", versioni[v].nome, avg_t[v] * 1e3, avg_t[0] / avg_t[v], termini / avg_t[v] / 1e9, avg_e[v], avg_r[v]);
 
-    free(A); free(B); free(C_cpu); free(C_variante); free(knn_cpu); free(knn_variante);
+    _mm_free(A); _mm_free(B); free(C_cpu); free(C_variante); free(knn_cpu); free(knn_variante);
     return 0;
 }

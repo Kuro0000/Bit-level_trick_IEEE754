@@ -132,10 +132,10 @@ __device__ __forceinline__ float pow_poly(float d, float p) {
 // Kernel
 // ***************************************************************************
 
-typedef float  (*Pow)(float, float);
+typedef float (*Pow)(float, float);
 
 // Kernel trasposta
-__global__ void trasposta(float* const in, float*  out, int righe, int colonne) {
+__global__ void trasposta(float* const in, float* out, int righe, int colonne) {
     __shared__ float tile[32][33];
     int x = blockIdx.x * 32 + threadIdx.x;
     int y = blockIdx.y * 32 + threadIdx.y;
@@ -154,8 +154,10 @@ __device__ __forceinline__ void minkowski_naive(float *A, float *B, float *C, in
     if (ix < N && iy < M) {
         unsigned int idx = ix * M + iy;
         float acc = 0;
+
+        #pragma unroll 4
         for(int k=0; k<D; k++) {
-            acc += pow_func(A[ix * D + k] - B[iy * D + k], p);
+            acc += pow_func(A[ix * D + k] - B[iy * D + k], p);      // pow_func(A[ix][k] - B[iy][k], p)
         }
         C[idx] = acc;
     }
@@ -169,8 +171,10 @@ __device__ __forceinline__ void minkowski_trasposta(float *A, float *Bt, float *
     if (ix < M && iy < N) {
         unsigned int idx = iy * M + ix;
         float acc = 0;
+
+        #pragma unroll 4
         for(int k=0; k<D; k++) {
-            acc += pow_func(A[iy * D + k] - Bt[k * M + ix], p);
+            acc += pow_func(A[iy * D + k] - Bt[k * M + ix], p);     // pow_func(A[iy][k] - Bt[k][ix], p)
         }
         C[idx] = acc;
     }
@@ -192,6 +196,7 @@ __device__ __forceinline__ void minkowski_tiled(const float *A, const float *B, 
         Bs[ty][tx] = B[brow * D + k0 + tx];         // = B[brow][k0+tx]
         __syncthreads();
 
+        #pragma unroll 4
         for (int k = 0; k < TILE; k++)
             acc += pow_func(As[ty][k] - Bs[tx][k], p);
         __syncthreads();
@@ -215,8 +220,8 @@ __device__ __forceinline__ void minkowski_misto(const float *A, const float *B, 
         Bs[ty][tx] = B[brow * D + k0 + tx];
         __syncthreads();
 
-        int k = 0;
-        for (; k + 1 < TILE; k += 2) {
+        #pragma unroll 2
+        for (int k = 0; k + 1 < TILE; k += 2) {
             acc_sfu += __powf(fabsf(As[ty][k] - Bs[tx][k]), p);
             acc_tr  += pow_func(As[ty][k + 1] - Bs[tx][k + 1], p);
         }
@@ -292,8 +297,7 @@ __global__ void misto_log (const float *A, const float *B, float *C, int N, int 
 __global__ void misto_fx  (const float *A, const float *B, float *C, int N, int M, int D, float p) { minkowski_misto(A, B, C, N, M, D, p, pow_log_fx); }
 __global__ void misto_poly(const float *A, const float *B, float *C, int N, int M, int D, float p) { minkowski_misto(A, B, C, N, M, D, p, pow_poly); }
 
-// Lancia il kernel del layout richiesto, istanziato per il metodo MET
-// Lancia la versione richiesta (sincronizza e controlla errori)
+// Lancia il kernel del layout richiesto
 static void lancia(Layout l, Metodo m, float *A, float *B, float *Bt, float *C, int N, int M, int D, float p, const Geometria *g) {
     switch (l) {
         case L_NAIVE:
