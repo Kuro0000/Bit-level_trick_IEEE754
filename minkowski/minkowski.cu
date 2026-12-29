@@ -3,7 +3,7 @@
 // C[i][j] = somma_k |A[i][k] - B[j][k]|^p        A: N x D, B: M x D     (p > 0)
 //
 // nvcc -arch=sm_75 -O3 minkowski.cu -o minkowski_cuda
-// ./minkowski_cuda [N] [M] [D] [p] [reps] [block_x] [block_y]     default: 1024 1024 256 0.5 5 16 16
+// ./minkowski_cuda [N] [M] [D] [p] [reps] [block_x] [block_y] [giri]     default: 1024 1024 256 0.5 5 16 16 0
 
 
 #include <cuda_runtime.h>
@@ -425,6 +425,7 @@ int main(int argc, char **argv) {
     int reps = (argc > 5) ? atoi(argv[5]) : 1;
     int block_dim_x = (argc > 6) ? atoi(argv[6]) : 16;
     int block_dim_y = (argc > 7) ? atoi(argv[7]) : 16;
+    int giri = (argc > 8) ? atoi(argv[8]) : 0;
     double termini = (double)N * M * D;
 
     if (N <= 0 || M <= 0 || D <= 0) {
@@ -533,6 +534,10 @@ int main(int argc, char **argv) {
                 t1 = cpuSecond() - t0;
                 tk = t1;
             } else {
+                // Durante il kNN su CPU la GPU resta ferma e puo' cambiare frequenza
+                for (int w = 0; w < giri; w++)
+                    lancia(versioni[v].layout, versioni[v].metodo, d_A, d_B, d_Bt, d_C, N, M, D, p, &g);
+
                 t0 = cpuSecond();
                 CHECK(cudaMemcpy(d_A, A, nA * sizeof(float), cudaMemcpyHostToDevice));
                 CHECK(cudaMemcpy(d_B, B, nB * sizeof(float), cudaMemcpyHostToDevice));
