@@ -91,7 +91,7 @@ __device__ __forceinline__ float pow_log(float d, float p) {
     int b = __float_as_int(fabsf(d));
     if (b == 0) return 0.0f;
     int L = b - BIAS_32;
-    int r = __float2int_rz(fmaf((float)L, p, (float)BIAS_32));
+    int r = __float2int_rn(fmaf((float)L, p, (float)BIAS_32));
     return __int_as_float(max(r, 0));
 }
 
